@@ -19,7 +19,7 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $Gxx = "g++"
 $Inc = "-I$Root/include"
 $Common = @("-std=c++17", "-O3", "-Wall", "-Wextra", "-Wno-unused-parameter", "-DNDEBUG", $Inc)
-$ScalarFlags = $Common + @("-fno-tree-vectorize", "-fno-tree-slp-vectorize")
+$ScalarFlags = $Common + @("-march=x86-64", "-mno-avx", "-mno-avx2", "-mno-fma", "-ffp-contract=off", "-fno-tree-vectorize", "-fno-tree-slp-vectorize")
 $AutoVecFlags = $Common + @("-march=native")
 $Avx2Flags = $Common + @("-mavx2", "-mfma", "-mbmi", "-mbmi2", "-mlzcnt", "-mpopcnt", "-mtune=native")
 

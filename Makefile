@@ -2,10 +2,11 @@ CXX      ?= g++
 IS_CLANG := $(findstring clang,$(shell $(CXX) --version 2>/dev/null))
 INC      := -Iinclude
 COMMON   := -std=c++17 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -DNDEBUG $(INC)
+SCALAR_ARCH := -march=x86-64 -mno-avx -mno-avx2 -mno-fma -ffp-contract=off
 ifeq ($(strip $(IS_CLANG)),)
-SCALAR   := $(COMMON) -fno-tree-vectorize -fno-tree-slp-vectorize
+SCALAR   := $(COMMON) $(SCALAR_ARCH) -fno-tree-vectorize -fno-tree-slp-vectorize
 else
-SCALAR   := $(COMMON) -fno-vectorize -fno-slp-vectorize
+SCALAR   := $(COMMON) $(SCALAR_ARCH) -fno-vectorize -fno-slp-vectorize
 endif
 AUTOVEC  := $(COMMON) -march=native
 AVX2     := $(COMMON) -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mtune=native
