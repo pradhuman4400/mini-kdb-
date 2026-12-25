@@ -4,6 +4,7 @@
 #include "mkdb/platform.hpp"
 #include "mkdb/hdb.hpp"
 #include "mkdb/wal.hpp"
+#include "mkdb/server.hpp"
 #include <filesystem>
 #include <cmath>
 #include <cstring>
@@ -20,6 +21,8 @@ static void print_usage() {
         << "  mkdb --generate [--data DIR] [--rows N] [--quotes M] [--syms S] [--parted]\n"
         << "  mkdb --info     [--data DIR]\n"
         << "  mkdb --exec SQL [--data DIR] [--backend scalar|autovec|avx2|avx512|mt]\n"
+        << "  mkdb --serve    [--data DIR] [--host 127.0.0.1] [--port 5000]\n"
+        << "  mkdb --hdb DIR  [--from YYYY.MM.DD] [--to YYYY.MM.DD] [--sym SYM]\n"
         << "  mkdb            [--data DIR] [--backend avx2]   (interactive REPL)\n\n"
         << "REPL commands:\n"
         << "  \\schema, \\info, \\cpu, \\mode <backend>, \\explain <sql>, \\help, \\quit\n"
@@ -48,6 +51,9 @@ int main(int argc, char** argv) {
     std::string exec_sql;
     bool do_gen = false;
     bool do_info = false;
+    bool do_serve = false;
+    uint16_t serve_port = 5000;
+    std::string serve_host = "127.0.0.1";
     bool build_parted = false;
     bool scaled_price = false;
     bool build_extras = false;
@@ -61,6 +67,9 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--generate") do_gen = true;
         else if (a == "--info") do_info = true;
+        else if (a == "--serve") do_serve = true;
+        else if (a == "--port" && i + 1 < argc) serve_port = static_cast<uint16_t>(std::stoul(argv[++i]));
+        else if (a == "--host" && i + 1 < argc) serve_host = argv[++i];
         else if (a == "--parted") build_parted = true;
         else if (a == "--scaled-price") scaled_price = true;
         else if (a == "--build-extras") build_extras = true;
@@ -168,6 +177,17 @@ int main(int argc, char** argv) {
         if (do_info) {
             std::cout << "CPU: " << mkdb::format_cpu_features(cpu) << "\n\n";
             for (const auto& nm : db.names()) std::cout << db.table(nm).describe() << "\n";
+            return 0;
+        }
+
+        if (do_serve) {
+            mkdb::IpcServer srv(db, serve_host, serve_port);
+            srv.start_listen();
+            std::cout << "mkdb IPC server listening on " << serve_host << ":" << srv.bound_port()
+                      << " (binary MKIP v1, tables:";
+            for (const auto& nm : db.names()) std::cout << " " << nm;
+            std::cout << ")\n" << std::flush;
+            srv.serve();
             return 0;
         }
 

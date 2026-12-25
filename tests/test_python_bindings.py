@@ -1,6 +1,8 @@
 import ctypes
 import math
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -91,7 +93,48 @@ def main():
             assert qres["columns"] == ["count", "std_price", "vwap"]
             db.close()
 
-        print("[PASS] Python zero-copy bindings, Arrow C Data Interface, WAL recovery, and HDB tests passed.")
+        # 4. TCP binary IPC server + persistent keep-alive Python Client roundtrip
+        mkdb_bin = ROOT / "bin" / ("mkdb.exe" if sys.platform == "win32" else "mkdb")
+        assert mkdb_bin.exists(), f"Missing mkdb binary: {mkdb_bin}"
+        proc = subprocess.Popen(
+            [str(mkdb_bin), "--serve", "--data", str(hdb_root / "2026.12.25"), "--host", "127.0.0.1", "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            banner = proc.stdout.readline().strip()
+            m = re.search(r"127\.0\.0\.1:(\d+)", banner)
+            assert m, f"Unexpected IPC startup banner: {banner!r}"
+            port = int(m.group(1))
+            with mkdb.Client("127.0.0.1", port, timeout=5.0) as cli:
+                r1 = cli.query("SELECT count(), stddev(price), vwap() FROM trades", backend="mt")
+                assert r1["rows_matched"] == 400
+                assert r1["columns"] == ["count", "std_price", "vwap"]
+                # Query JSON returns display-formatted strings (4 decimal places for prices/VWAP).
+                assert r1["rows"][0][2] == f"{agg['vwap']:.4f}", (
+                    f"IPC vwap mismatch: {r1['rows'][0][2]} vs {agg['vwap']:.4f}"
+                )
+
+                r2 = cli.query("SELECT min(price), max(price) FROM trades", backend="avx2")
+                assert r2["rows_matched"] == 400
+
+                got_err = False
+                try:
+                    cli.query("SELECT bogus() FROM nonexistent", backend="avx2")
+                except RuntimeError:
+                    got_err = True
+                assert got_err, "Expected RuntimeError for invalid IPC query"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        print("[PASS] Python zero-copy bindings, Arrow C Data Interface, WAL recovery, HDB, and IPC Client tests passed.")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

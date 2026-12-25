@@ -11,6 +11,8 @@ import atexit
 import ctypes
 import json
 import os
+import socket
+import struct
 from pathlib import Path
 from typing import Optional
 
@@ -436,4 +438,48 @@ class Hdb:
             self._h = 0
 
     def __del__(self) -> None:
+        self.close()
+
+
+class Client:
+    """Zero-dependency TCP binary IPC client (MKIP v1) for `mkdb --serve`."""
+
+    _MAGIC = 0x50494B4D  # 'MKIP'
+    _VERSION = 1
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 5000, timeout: float = 10.0):
+        self.host = host
+        self.port = port
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("IPC server closed connection")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def query(self, sql: str, backend: str = "mt") -> dict:
+        payload = sql.encode("utf-8")
+        hdr = struct.pack("<IIII", self._MAGIC, self._VERSION, _bk(backend), len(payload))
+        self._sock.sendall(hdr + payload)
+        status, body_len = struct.unpack("<II", self._recv_exact(8))
+        body = self._recv_exact(body_len).decode("utf-8")
+        parsed = json.loads(body)
+        if status != 0:
+            raise RuntimeError(parsed.get("error", body))
+        return parsed
+
+    def close(self) -> None:
+        if getattr(self, "_sock", None) is not None:
+            self._sock.close()
+            self._sock = None
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, *args) -> None:
         self.close()

@@ -8,7 +8,10 @@
 #include "mkdb/table.hpp"
 #include "mkdb/wal.hpp"
 #include "mkdb/hdb.hpp"
+#include "mkdb/lockfree_ingest.hpp"
+#include "mkdb/server.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +22,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -55,8 +59,10 @@ static void run_test(const char* name, void (*fn)()) {
         ++g_failed;
     }
     if (g_failed == before_fail) {
-        std::cout << "[PASS] " << name << "\n";
+        std::cout << "[PASS] " << name << "\n" << std::flush;
         ++g_passed;
+    } else {
+        std::cerr << std::flush;
     }
 }
 
@@ -643,6 +649,282 @@ static void test_wal_recovery_and_hdb_partition_pruning() {
     fs::remove_all(dir);
 }
 
+static void test_lockfree_ingest_and_ipc_server() {
+    std::string dir = "build/test_v4_ingest";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::string wal_path = dir + "/ingest.wal";
+    std::string hdb_root = dir + "/hdb";
+    {
+        mkdb::LockFreeIngest ingest(wal_path, false);
+
+        constexpr int kProducers = 4;
+        constexpr int kPerProd = 5000;
+        constexpr uint64_t kTotal = kProducers * kPerProd;
+        const int64_t t0 = 1798191000000000000LL;
+        static const char* kSyms[4] = {"AAPL", "MSFT", "NVDA", "GOOGL"};
+
+        std::atomic<bool> readers_stop{false};
+        std::atomic<bool> reader_bad{false};
+        std::atomic<uint64_t> reader_polls{0};
+
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 2; ++r) {
+            readers.emplace_back([&]() {
+                uint64_t prev_rows = 0;
+                while (!readers_stop.load(std::memory_order_acquire)) {
+                    auto snap = ingest.snapshot();
+                    if (!snap || snap->row_count < prev_rows ||
+                        !std::isfinite(snap->vwap()) || !std::isfinite(snap->mean()) ||
+                        (snap->row_count > 0 && snap->min_price > snap->max_price)) {
+                        reader_bad.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    prev_rows = snap->row_count;
+                    reader_polls.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::yield();
+                }
+            });
+        }
+
+        double expected_price_sum = 0.0;
+        double expected_pv_sum = 0.0;
+        double expected_vol_sum = 0.0;
+        double expected_min = std::numeric_limits<double>::infinity();
+        double expected_max = -std::numeric_limits<double>::infinity();
+        for (int p = 0; p < kProducers; ++p) {
+            for (int i = 0; i < kPerProd; ++i) {
+                double px = 100.0 + p * 10.0 + (i % 250) * 0.25;
+                int64_t vol = 100 + ((p * 31 + i) % 500);
+                expected_price_sum += px;
+                expected_pv_sum += px * static_cast<double>(vol);
+                expected_vol_sum += static_cast<double>(vol);
+                expected_min = std::min(expected_min, px);
+                expected_max = std::max(expected_max, px);
+            }
+        }
+        double expected_vwap = expected_pv_sum / expected_vol_sum;
+
+        std::vector<std::thread> producers;
+        for (int p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p]() {
+                for (int i = 0; i < kPerProd; ++i) {
+                    int64_t ts = t0 + (static_cast<int64_t>(i) * kProducers + p) * 1000LL;
+                    double px = 100.0 + p * 10.0 + (i % 250) * 0.25;
+                    int64_t vol = 100 + ((p * 31 + i) % 500);
+                    ingest.submit_spin(ts, kSyms[(p + i) & 3], px, vol, static_cast<uint8_t>((p + i) & 1));
+                }
+            });
+        }
+        for (auto& th : producers) th.join();
+        ingest.drain();
+        readers_stop.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+
+        CHECK(!reader_bad.load(std::memory_order_relaxed), "concurrent snapshot reader saw invalid state");
+        CHECK(reader_polls.load(std::memory_order_relaxed) > 0, "snapshot readers ran");
+        CHECK(ingest.submitted_count() == kTotal, "ingest submitted_count mismatch");
+        CHECK(ingest.committed_count() == kTotal, "ingest committed_count mismatch");
+
+        auto snap = ingest.snapshot();
+        CHECK(snap && snap->row_count == kTotal, "final snapshot row_count mismatch");
+        CHECK_NEAR(snap->min_price, expected_min, 1e-12, "ingest min_price");
+        CHECK_NEAR(snap->max_price, expected_max, 1e-12, "ingest max_price");
+        CHECK_NEAR(snap->price_sum, expected_price_sum, 1e-10, "ingest price_sum");
+        CHECK_NEAR(snap->vwap(), expected_vwap, 1e-12, "ingest vwap");
+
+        // Flush to date-partitioned HDB and verify parity + WAL reset
+        ingest.flush_to_hdb(hdb_root, "2026.12.25", "trades", true, false);
+        CHECK(ingest.committed_count() == 0, "committed_count reset after flush");
+        CHECK(ingest.snapshot()->row_count == 0, "snapshot reset after flush");
+
+        mkdb::Hdb hdb = mkdb::Hdb::open(hdb_root, "trades");
+        CHECK(hdb.total_rows() == kTotal, "flushed HDB total_rows mismatch");
+        auto hagg = hdb.aggregate("2026.12.25", "2026.12.25", "", mkdb::Backend::MtAvx2);
+        CHECK(hagg.count == kTotal, "flushed HDB agg count mismatch");
+        CHECK_NEAR(hagg.vwap(), expected_vwap, 1e-12, "flushed HDB vwap matches ingest");
+
+        // Push 50 post-flush ticks, stop cleanly, and verify WAL recovery
+        for (int i = 0; i < 50; ++i) {
+            ingest.submit_spin(t0 + 1000000000LL + i * 1000LL, "AAPL", 155.0, 10, 0);
+        }
+        ingest.drain();
+        ingest.stop();
+
+        mkdb::RdbTable reopened(wal_path, true);
+        CHECK(reopened.recovery_stats().records_recovered == 50, "post-flush WAL recovered 50 ticks");
+
+        // TCP binary IPC server roundtrip (ephemeral port)
+        mkdb::Database db;
+        db.mount("trades", hdb_root + "/2026.12.25/trades");
+        mkdb::IpcServer srv(db, "127.0.0.1", 0);
+        srv.start_listen();
+        uint16_t port = srv.bound_port();
+        CHECK(port > 0, "IPC server bound ephemeral port");
+        struct SrvGuard {
+            mkdb::IpcServer& srv;
+            std::thread th;
+            ~SrvGuard() {
+                srv.stop();
+                if (th.joinable()) th.join();
+            }
+        } guard{srv, std::thread([&]() { srv.serve(); })};
+
+        uint32_t st = 99;
+        std::string r_ok = mkdb::ipc_query_once(
+            "127.0.0.1", port, "SELECT count(), vwap() FROM trades", mkdb::Backend::MtAvx2, &st);
+        uint32_t st_err = 99;
+        std::string r_err = mkdb::ipc_query_once(
+            "127.0.0.1", port, "SELECT bogus() FROM nonexistent", mkdb::Backend::Avx2, &st_err);
+        uint32_t st_ok2 = 99;
+        std::string r_ok2 = mkdb::ipc_query_once(
+            "127.0.0.1", port, "SELECT min(price), max(price) FROM trades", mkdb::Backend::Avx2, &st_ok2);
+
+        srv.stop();
+        guard.th.join();
+
+        CHECK(st == 0 && r_ok.find("\"rows_matched\":20000") != std::string::npos, "IPC valid query 1 failed: " + r_ok);
+        CHECK(st_err == 1 && r_err.find("\"error\"") != std::string::npos, "IPC error query failed: " + r_err);
+        CHECK(st_ok2 == 0 && r_ok2.find("\"rows_matched\":20000") != std::string::npos, "IPC valid query 2 failed: " + r_ok2);
+        CHECK(srv.queries_served() == 2, "IPC queries_served expected 2");
+    }
+    fs::remove_all(dir);
+}
+
+static void test_real_feed_edge_cases() {
+    std::string dir = "build/test_v4_edge";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        const int64_t t0 = 1798191000000000000LL;
+        const int64_t s1 = 1000000000LL;
+
+        // Build trades with:
+        // - timestamp ties (3 AAPL trades at exact t0)
+        // - trading halt (1-hour gap before burst 2)
+        // - single-tick symbol ("SOLO")
+        // - symbol absent from quotes ("GHOST")
+        // - trade exactly 1ns after a quote (tests tolerance_ns = 0)
+        std::string tdir = dir + "/trades";
+        std::string qdir = dir + "/quotes";
+        fs::create_directories(tdir);
+        fs::create_directories(qdir);
+
+        mkdb::SymbolDictionary tdict, qdict;
+        uint8_t tc_aapl = static_cast<uint8_t>(tdict.intern("AAPL"));
+        uint8_t tc_solo = static_cast<uint8_t>(tdict.intern("SOLO"));
+        uint8_t tc_ghost = static_cast<uint8_t>(tdict.intern("GHOST"));
+        tdict.save(tdir + "/sym.dict");
+
+        uint8_t qc_aapl = static_cast<uint8_t>(qdict.intern("AAPL"));
+        uint8_t qc_solo = static_cast<uint8_t>(qdict.intern("SOLO"));
+        qdict.save(qdir + "/sym.dict"); // GHOST intentionally omitted
+
+        std::vector<int64_t> tts = {
+            t0, t0, t0,                 // 3 timestamp-tied AAPL trades
+            t0 + 1,                     // 1ns after AAPL quote@t0 (fails tol=0)
+            t0 + 500,                   // GHOST trade (absent from quotes)
+            t0 + 3600 * s1,             // after 1-hour trading halt: AAPL
+            t0 + 3600 * s1 + 1000       // single-tick SOLO trade
+        };
+        std::vector<uint8_t> tsym = {tc_aapl, tc_aapl, tc_aapl, tc_aapl, tc_ghost, tc_aapl, tc_solo};
+        std::vector<double> tp    = {100.0,   102.0,   101.0,   101.5,   50.0,     110.0,   250.0};
+        std::vector<int64_t> tvol = {10,      20,      30,      40,      100,      50,      7};
+
+        std::vector<int64_t> qts = {t0, t0, t0 + 3600 * s1, t0 + 3600 * s1 + 1000};
+        std::vector<uint8_t> qsym = {qc_aapl, qc_aapl, qc_aapl, qc_solo};
+        std::vector<double> qbid = {99.9, 100.1, 109.8, 249.5};
+        std::vector<double> qask = {100.1, 100.3, 110.2, 250.5};
+
+        auto write_trades = [&]() {
+            mkdb::EncodedColumnWriter w_ts(tdir + "/ts.col", mkdb::DType::TimestampNs, mkdb::Encoding::DeltaForBp, tts.size(), mkdb::kColFlagSorted);
+            w_ts.write_rows(tts.data(), tts.size()); w_ts.finalize();
+            mkdb::RawColumnWriter w_s(tdir + "/sym.col", mkdb::DType::Symbol, tts.size(), 0, 1);
+            w_s.write_rows(tsym.data(), tsym.size()); w_s.finalize();
+            mkdb::RawColumnWriter w_p(tdir + "/price.col", mkdb::DType::Double, tts.size());
+            w_p.write_rows(tp.data(), tp.size()); w_p.finalize();
+            mkdb::EncodedColumnWriter w_v(tdir + "/volume.col", mkdb::DType::Int64, mkdb::Encoding::ForBp, tvol.size());
+            w_v.write_rows(tvol.data(), tvol.size()); w_v.finalize();
+            std::vector<mkdb::TableColDesc> desc(4);
+            std::memset(desc.data(), 0, sizeof(mkdb::TableColDesc) * 4);
+            std::strcpy(desc[0].name, "ts"); desc[0].dtype = (uint8_t)mkdb::DType::TimestampNs; desc[0].encoding = (uint8_t)mkdb::Encoding::DeltaForBp; desc[0].flags = mkdb::kColFlagSorted;
+            std::strcpy(desc[1].name, "sym"); desc[1].dtype = (uint8_t)mkdb::DType::Symbol; desc[1].encoding = (uint8_t)mkdb::Encoding::Dict; desc[1].code_width = 1;
+            std::strcpy(desc[2].name, "price"); desc[2].dtype = (uint8_t)mkdb::DType::Double;
+            std::strcpy(desc[3].name, "volume"); desc[3].dtype = (uint8_t)mkdb::DType::Int64; desc[3].encoding = (uint8_t)mkdb::Encoding::ForBp;
+            mkdb::Table::write_manifest(tdir, tts.size(), 0, desc);
+        };
+        auto write_quotes = [&]() {
+            mkdb::EncodedColumnWriter w_ts(qdir + "/ts.col", mkdb::DType::TimestampNs, mkdb::Encoding::DeltaForBp, qts.size(), mkdb::kColFlagSorted);
+            w_ts.write_rows(qts.data(), qts.size()); w_ts.finalize();
+            mkdb::RawColumnWriter w_s(qdir + "/sym.col", mkdb::DType::Symbol, qts.size(), 0, 1);
+            w_s.write_rows(qsym.data(), qsym.size()); w_s.finalize();
+            mkdb::RawColumnWriter w_b(qdir + "/bid.col", mkdb::DType::Double, qts.size());
+            w_b.write_rows(qbid.data(), qbid.size()); w_b.finalize();
+            mkdb::RawColumnWriter w_a(qdir + "/ask.col", mkdb::DType::Double, qts.size());
+            w_a.write_rows(qask.data(), qask.size()); w_a.finalize();
+            std::vector<mkdb::TableColDesc> desc(4);
+            std::memset(desc.data(), 0, sizeof(mkdb::TableColDesc) * 4);
+            std::strcpy(desc[0].name, "ts"); desc[0].dtype = (uint8_t)mkdb::DType::TimestampNs; desc[0].encoding = (uint8_t)mkdb::Encoding::DeltaForBp; desc[0].flags = mkdb::kColFlagSorted;
+            std::strcpy(desc[1].name, "sym"); desc[1].dtype = (uint8_t)mkdb::DType::Symbol; desc[1].encoding = (uint8_t)mkdb::Encoding::Dict; desc[1].code_width = 1;
+            std::strcpy(desc[2].name, "bid"); desc[2].dtype = (uint8_t)mkdb::DType::Double;
+            std::strcpy(desc[3].name, "ask"); desc[3].dtype = (uint8_t)mkdb::DType::Double;
+            mkdb::Table::write_manifest(qdir, qts.size(), 0, desc);
+        };
+        write_trades();
+        write_quotes();
+
+        mkdb::Table trades = mkdb::Table::open(tdir);
+        mkdb::Table quotes = mkdb::Table::open(qdir);
+
+        // 1. Trading halt: 60s OHLCV bars skip the empty 1-hour halt window (exactly 2 bars)
+        auto bars = mkdb::k_ohlcv_bars(trades, 60 * s1, false, -1, 0, trades.row_count(), mkdb::Backend::Avx2);
+        CHECK(bars.size() == 2, "OHLCV halt should produce exactly 2 non-empty bars");
+        CHECK(bars[0].trades == 5 && bars[1].trades == 2, "OHLCV bar trade counts across halt");
+        CHECK(bars[0].open == 100.0 && bars[0].low == 50.0 && bars[0].high == 102.0, "OHLCV bar 0 stats");
+        CHECK(bars[1].open == 110.0 && bars[1].close == 250.0, "OHLCV bar 1 stats");
+
+        // 2. Single-tick symbol ("SOLO")
+        auto solo_bars = mkdb::k_ohlcv_bars(trades, 60 * s1, false, tc_solo, 0, trades.row_count(), mkdb::Backend::Avx2);
+        CHECK(solo_bars.size() == 1 && solo_bars[0].trades == 1 && solo_bars[0].open == 250.0 && solo_bars[0].close == 250.0,
+              "single-tick symbol OHLCV");
+
+        // 3. ASOF join unlimited: timestamp ties pick latest quote at t0 (bid=100.1); GHOST unmatched
+        std::vector<mkdb::AjRow> aj_s_rows, aj_x_rows;
+        auto aj_s = mkdb::k_asof_join(trades, quotes, -1, 20, &aj_s_rows, mkdb::Backend::Scalar, -1);
+        auto aj_x = mkdb::k_asof_join(trades, quotes, -1, 20, &aj_x_rows, mkdb::Backend::Avx2, -1);
+        CHECK(aj_s.matched == 6 && aj_s.unmatched == 1, "aj unlimited matched=6, GHOST unmatched=1");
+        CHECK(aj_x.matched == aj_s.matched && aj_x.unmatched == aj_s.unmatched, "aj scalar vs avx2 parity");
+        CHECK(aj_x_rows[0].bid == 100.1 && aj_x_rows[1].bid == 100.1 && aj_x_rows[2].bid == 100.1,
+              "timestamp ties select last quote at equal ts");
+        CHECK(aj_x_rows[3].matched == 1 && aj_x_rows[3].bid == 100.1, "trade +1ns matches quote@t0");
+        CHECK(aj_x_rows[4].matched == 0, "GHOST absent from quotes is unmatched");
+        CHECK(aj_x_rows[5].matched == 1 && aj_x_rows[5].bid == 109.8, "post-halt AAPL matched");
+        CHECK(aj_x_rows[6].matched == 1 && aj_x_rows[6].bid == 249.5, "SOLO matched");
+
+        // 4. Exact-timestamp tolerance_ns = 0: trade@t0+1ns and GHOST both unmatched
+        std::vector<mkdb::AjRow> tol_rows;
+        auto aj_tol = mkdb::k_asof_join(trades, quotes, -1, 20, &tol_rows, mkdb::Backend::Avx2, 0);
+        CHECK(aj_tol.matched == 5 && aj_tol.unmatched == 2, "aj tolerance_ns=0 excludes +1ns trade");
+        CHECK(tol_rows[3].matched == 0, "trade@t0+1ns rejected under tol=0");
+
+        // 5. Out-of-order timestamps (negative deltas) round-trip cleanly in DELTA_FOR_BP
+        std::vector<int64_t> ooo_ts = {t0 + 500, t0 + 100, t0 + 900, t0 + 900, t0 - 200, t0 + 1234};
+        std::string ooo_file = dir + "/ooo_ts.col";
+        {
+            mkdb::EncodedColumnWriter w(ooo_file, mkdb::DType::TimestampNs, mkdb::Encoding::DeltaForBp, ooo_ts.size(), 0);
+            w.write_rows(ooo_ts.data(), ooo_ts.size());
+            w.finalize();
+            mkdb::Column ooo_col = mkdb::Column::open("ooo_ts", ooo_file);
+            std::vector<int64_t> dec(ooo_ts.size());
+            mkdb::k_decode_i64_range(ooo_col, 0, ooo_ts.size(), dec.data(), mkdb::Backend::Avx2);
+            CHECK(dec == ooo_ts, "out-of-order negative-delta DELTA_FOR_BP round-trip");
+            auto st = mkdb::k_scan_stats_i64_col(ooo_col, 0, ooo_ts.size(), mkdb::Backend::Avx2);
+            CHECK(st.min_v == t0 - 200 && st.max_v == t0 + 1234, "out-of-order min/max scan");
+        }
+    }
+    fs::remove_all(dir);
+}
+
 static int dump_parity_fixture(const std::string& out_dir) {
     fs::create_directories(out_dir);
     mkdb::GenConfig cfg;
@@ -735,6 +1017,8 @@ int main(int argc, char** argv) {
     run_test("end_to_end_tables_aj_ohlcv_parted_dsl", test_end_to_end_tables_aj_ohlcv_parted_and_dsl);
     run_test("parallel_quant_features_and_dec64", test_parallel_quant_features_and_dec64);
     run_test("wal_recovery_and_hdb_partition_pruning", test_wal_recovery_and_hdb_partition_pruning);
+    run_test("lockfree_ingest_and_ipc_server", test_lockfree_ingest_and_ipc_server);
+    run_test("real_feed_edge_cases", test_real_feed_edge_cases);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
 }

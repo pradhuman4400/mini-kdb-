@@ -16,10 +16,16 @@ A zero-dependency C++17 columnar tick database modeled after kdb+ and ClickHouse
 - **WAL Ingest & Date-Partitioned HDB**:
   - `RdbTable` backed by a checksummed (`FNV-1a`), self-framing append-only binary WAL (`os_fsync` / `_commit`). Replay stops cleanly at any torn/corrupted tail record and checkpoints on `flush_to_hdb(root, "YYYY.MM.DD", ...)`.
   - `Hdb` scans `YYYY.MM.DD/trades` partitions with date-range partition pruning, Chan's parallel variance merge across days, and `` `p# `` per-symbol slicing.
+- **Lock-Free Multi-Producer Ingestion (`LockFreeIngest`)**:
+  - Integrates a C++17 port of the bounded Vyukov MPMC ring buffer from [Lock-free-ring-buffer](https://github.com/pradhuman4400/Lock-free-ring-buffer) (`include/mkdb/mpmc_ring_buffer.hpp`): strict `acquire`/`release`/`relaxed` memory ordering (zero `seq_cst`) and 64-byte cache-line-isolated cells to eliminate false sharing.
+  - Dedicated committer thread drains batches into `RdbTable`/WAL and publishes immutable `std::shared_ptr<const LiveSnapshot>` updates via atomic load/store, so concurrent readers inspect live VWAP/min/max/count with zero writer stalls.
+- **TCP Binary IPC Server & Python `Client`**:
+  - Zero-dependency cross-platform WinSock2/POSIX TCP server (`mkdb --serve --host 127.0.0.1 --port 5000`) speaking the `MKIP` v1 binary framing protocol (16B request header + SQL → 8B response header + JSON body, keep-alive, `TCP_NODELAY`), paired with `mkdb.Client` in Python and `ipc_query_once()` in C++.
 - **Zero-Copy C ABI, Python & Arrow C Data Interface**:
   - `mkdb_c.dll` / `libmkdb_c.so` exposes zero-copy read-only NumPy views (`tbl.column_numpy("price")`), official Apache Arrow C Data Interface structs (`ArrowSchema` + `ArrowArray`, zero compile-time dependency on `libarrow`), vectorized analytics, SQL/DSL JSON queries, `Rdb`, and `Hdb`.
-- **Linux CI & Sanitizers**:
-  - GitHub Actions runs **GCC + Clang** builds, **ASan + UBSan** leak/UB checks, **AVX-512 compile check**, **scalar TU disassembly guard**, C++ unit/integration tests, Pandas parity, and Python bindings tests on every push.
+- **Feed Edge-Case Tests, Linux CI & Sanitizers**:
+  - `mkdb_tests` covers 8 suites including real-world feed quirks (timestamp ties, trading halts skipping empty OHLCV bars, single-tick symbols, symbols absent from quotes, `tolerance_ns = 0` exact matches, and negative-delta out-of-order timestamps in `DELTA_FOR_BP`).
+  - GitHub Actions runs **GCC + Clang** builds, **ASan + UBSan** leak/UB checks, **TSan** race detection (covering `LockFreeIngest`, `ThreadPool`, and `IpcServer`), **AVX-512 compile check**, **scalar TU disassembly guard**, C++ unit/integration tests, Pandas parity, and Python bindings + IPC `Client` tests on every push.
 
 ## Peer Engine Benchmark (100M Rows)
 
@@ -61,6 +67,9 @@ python3 tests/test_python_bindings.py
 
 # ASan + UBSan leak & UB check
 make asan && ASAN_OPTIONS=detect_leaks=1 ./bin/mkdb_tests_asan
+
+# ThreadSanitizer check (lock-free ingest, ThreadPool, IPC server)
+make tsan && TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 ./bin/mkdb_tests_tsan
 ```
 
 ### Generate 100M Rows & Run Queries
@@ -76,6 +85,9 @@ make asan && ASAN_OPTIONS=detect_leaks=1 ./bin/mkdb_tests_asan
 .\bin\mkdb.exe --data data --backend mt --exec "SELECT ohlcv(1m) FROM trades WHERE sym = 'AAPL' LIMIT 10"
 .\bin\mkdb.exe --data data --backend avx2 --exec "SELECT rolling_vwap(5s) FROM trades WHERE sym = 'AAPL'"
 .\bin\mkdb.exe --hdb my_hdb --from 2026.12.24 --to 2026.12.25 --sym AAPL --backend mt
+
+# Start TCP binary IPC server (MKIP v1)
+.\bin\mkdb.exe --serve --data data --host 127.0.0.1 --port 5000
 
 # Benchmarks
 python bench\run_benchmarks.py --iters 5 --py-iters 3   # Scalar/AutoVec/AVX2/MT + codecs + NumPy/Pandas
@@ -107,7 +119,17 @@ with mkdb.Table.open("data/trades") as tbl:
     schema.release(ctypes.byref(schema))
     print(tbl.full_agg(with_vol=True, backend="mt"))
     print(tbl.vwap("AAPL", backend="mt"))
+
+# 4. Persistent keep-alive TCP binary IPC query (`mkdb --serve --port 5000`)
+with mkdb.Client("127.0.0.1", 5000) as client:
+    print(client.query("SELECT count(), vwap() FROM trades", backend="mt"))
 ```
+
+## Scope & Current Limitations
+
+- **Specialized tick engine, not a general-purpose SQL engine**: supports domain-specific tick analytics (`aj`, `ohlcv`, `rolling_vwap`, `ema`, `twap`, `vwap`, fused aggregates, simple `WHERE` predicates with `AND`/`OR`/`IN`/`BETWEEN`). General relational joins, arbitrary SQL expressions, nulls, and variable-length strings are intentionally out of scope.
+- **IPC concurrency**: `IpcServer` currently handles clients sequentially in its accept loop (one keep-alive connection at a time) for simplicity and race-free querying; concurrent client multiplexing is future work.
+- **Synthetic market data**: includes a deterministic generator and real-world feed edge-case unit tests, not a live exchange PCAP/ITCH feed handler.
 
 ## License
 

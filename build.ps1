@@ -46,6 +46,8 @@ $objs += Compile-Obj "src/column.cpp"          "column.o"          $Common
 $objs += Compile-Obj "src/table.cpp"           "table.o"           $Common
 $objs += Compile-Obj "src/wal.cpp"             "wal.o"             $Common
 $objs += Compile-Obj "src/hdb.cpp"             "hdb.o"             $Common
+$objs += Compile-Obj "src/lockfree_ingest.cpp" "lockfree_ingest.o" $Common
+$objs += Compile-Obj "src/server.cpp"          "server.o"          $Common
 $objs += Compile-Obj "src/kernels_scalar.cpp"  "kernels_scalar.o"  $ScalarFlags
 $objs += Compile-Obj "src/kernels_autovec.cpp" "kernels_autovec.o" $AutoVecFlags
 $objs += Compile-Obj "src/kernels_avx2.cpp"    "kernels_avx2.o"    $Avx2Flags
@@ -60,7 +62,7 @@ $mainObj  = Compile-Obj "src/main.cpp"        "main.o"       $Common
 $benchObj = Compile-Obj "src/bench_main.cpp"  "bench_main.o" $Common
 $testObj  = Compile-Obj "tests/test_main.cpp" "test_main.o"  $Common
 
-$LinkFlags = @("-O3", "-pthread", "-static-libgcc", "-static-libstdc++")
+$LinkFlags = @("-O3", "-pthread", "-static-libgcc", "-static-libstdc++", "-lws2_32")
 
 Write-Host "  [LINK] bin/mkdb.exe"
 & $Gxx @objs $mainObj @LinkFlags -o (Join-Path $BinDir "mkdb.exe")
@@ -75,7 +77,7 @@ Write-Host "  [LINK] bin/mkdb_tests.exe"
 if ($LASTEXITCODE -ne 0) { throw "Failed linking mkdb_tests.exe" }
 
 Write-Host "  [LINK] bin/mkdb_c.dll"
-$DllLinkFlags = @("-O3", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic", "-pthread")
+$DllLinkFlags = @("-O3", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic", "-pthread", "-lws2_32")
 & $Gxx -shared @objs $cApiObj @DllLinkFlags -o (Join-Path $BinDir "mkdb_c.dll")
 if ($LASTEXITCODE -ne 0) { throw "Failed linking mkdb_c.dll" }
 
