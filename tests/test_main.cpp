@@ -1,0 +1,534 @@
+#include "mkdb/codec.hpp"
+#include "mkdb/column.hpp"
+#include "mkdb/cpu_features.hpp"
+#include "mkdb/generator.hpp"
+#include "mkdb/kernels.hpp"
+#include "mkdb/platform.hpp"
+#include "mkdb/query.hpp"
+#include "mkdb/table.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << msg << " (line " << __LINE__ << ")\n"; \
+        ++g_failed; \
+        return; \
+    } \
+} while (0)
+
+#define CHECK_NEAR(a, b, rel_tol, msg) do { \
+    double _a = (a), _b = (b); \
+    double _diff = std::fabs(_a - _b); \
+    double _scale = std::max(1.0, std::max(std::fabs(_a), std::fabs(_b))); \
+    if (!std::isfinite(_a) || !std::isfinite(_b) || _diff > (rel_tol) * _scale) { \
+        std::cerr << "[FAIL] " << msg << ": got=" << _a << " expected=" << _b \
+                  << " diff=" << _diff << " (line " << __LINE__ << ")\n"; \
+        ++g_failed; \
+        return; \
+    } \
+} while (0)
+
+static void run_test(const char* name, void (*fn)()) {
+    int before_fail = g_failed;
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        std::cerr << "[FAIL] " << name << " threw exception: " << e.what() << "\n";
+        ++g_failed;
+    }
+    if (g_failed == before_fail) {
+        std::cout << "[PASS] " << name << "\n";
+        ++g_passed;
+    }
+}
+
+static void test_codec_all_bit_widths() {
+    std::mt19937_64 rng(42);
+    std::vector<uint8_t> buf(mkdb::kBlockSize * 8 + 64);
+    std::vector<int64_t> src(mkdb::kBlockSize);
+    std::vector<int64_t> out_s(mkdb::kBlockSize), out_a(mkdb::kBlockSize);
+
+    // Exhaustively test FOR_BP for bit widths 0..64!
+    for (int bw = 0; bw <= 64; ++bw) {
+        uint64_t max_off = (bw == 0) ? 0 : ((bw == 64) ? ~0ULL : ((1ULL << bw) - 1ULL));
+        int64_t base = (bw == 64) ? std::numeric_limits<int64_t>::min() : -100000;
+        for (size_t i = 0; i < mkdb::kBlockSize; ++i) {
+            uint64_t off = (bw == 0) ? 0 : (rng() & max_off);
+            if (i == 0) off = 0;
+            if (i == 1) off = max_off;
+            src[i] = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
+        }
+        mkdb::BlockMeta meta{};
+        mkdb::ZoneMapEntry zone{};
+        mkdb::encode_for_bp_block(src.data(), mkdb::kBlockSize, buf.data(), meta, zone);
+        CHECK(meta.bit_width == bw, "FOR_BP expected exact bit_width=" + std::to_string(bw));
+        mkdb::decode_for_bp_block_scalar(buf.data(), meta, out_s.data());
+        mkdb::decode_for_bp_block_avx2(buf.data(), meta, out_a.data());
+        for (size_t i = 0; i < mkdb::kBlockSize; ++i) {
+            CHECK(out_s[i] == src[i], "FOR_BP scalar mismatch at bw=" + std::to_string(bw));
+            CHECK(out_a[i] == src[i], "FOR_BP avx2 mismatch at bw=" + std::to_string(bw));
+        }
+    }
+
+    // Test DELTA_FOR_BP across bit widths 0..63 (including epoch-ns monotonic timestamps & negative deltas)
+    for (int bw : {0, 1, 2, 3, 7, 8, 9, 11, 13, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 55, 63}) {
+        uint64_t mask = (bw == 0) ? 0 : ((1ULL << bw) - 1ULL);
+        int64_t cur = 1798191000000000000LL;
+        int64_t min_d = (bw % 2 == 0) ? 100 : -50;
+        src[0] = cur;
+        for (size_t i = 1; i < mkdb::kBlockSize; ++i) {
+            uint64_t off = (bw == 0) ? 0 : (rng() & mask);
+            if (i == 1) off = 0;
+            if (i == 2) off = mask;
+            // Clamp huge bw so we test pure modular arithmetic without UB
+            int64_t d = static_cast<int64_t>(static_cast<uint64_t>(min_d) + off);
+            cur = static_cast<int64_t>(static_cast<uint64_t>(cur) + static_cast<uint64_t>(d));
+            src[i] = cur;
+        }
+        mkdb::BlockMeta meta{};
+        mkdb::ZoneMapEntry zone{};
+        mkdb::encode_delta_for_bp_block(src.data(), mkdb::kBlockSize, buf.data(), meta, zone);
+        mkdb::decode_delta_for_bp_block_scalar(buf.data(), meta, out_s.data());
+        mkdb::decode_delta_for_bp_block_avx2(buf.data(), meta, out_a.data());
+        for (size_t i = 0; i < mkdb::kBlockSize; ++i) {
+            CHECK(out_s[i] == src[i], "DELTA_FOR_BP scalar mismatch bw=" + std::to_string(bw));
+            CHECK(out_a[i] == src[i], "DELTA_FOR_BP avx2 mismatch bw=" + std::to_string(bw));
+        }
+    }
+
+    // Test DOD_FOR_BP across bit widths 0..40 and partial tails
+    for (int bw : {0, 1, 3, 7, 8, 12, 16, 20, 32, 40}) {
+        uint64_t mask = (bw == 0) ? 0 : ((1ULL << bw) - 1ULL);
+        int64_t v = 1798191000000000000LL;
+        int64_t d = 250;
+        src[0] = v;
+        v += d;
+        src[1] = v;
+        for (size_t i = 2; i < mkdb::kBlockSize; ++i) {
+            int64_t dd = (bw == 0) ? 0 : static_cast<int64_t>((rng() & mask) - (mask >> 1));
+            d = static_cast<int64_t>(static_cast<uint64_t>(d) + static_cast<uint64_t>(dd));
+            v = static_cast<int64_t>(static_cast<uint64_t>(v) + static_cast<uint64_t>(d));
+            src[i] = v;
+        }
+        mkdb::BlockMeta meta{};
+        mkdb::ZoneMapEntry zone{};
+        mkdb::encode_dod_for_bp_block(src.data(), mkdb::kBlockSize, buf.data(), meta, zone);
+        mkdb::decode_dod_for_bp_block_scalar(buf.data(), meta, out_s.data());
+        mkdb::decode_dod_for_bp_block_avx2(buf.data(), meta, out_a.data());
+        for (size_t i = 0; i < mkdb::kBlockSize; ++i) {
+            CHECK(out_s[i] == src[i], "DOD_FOR_BP scalar mismatch bw=" + std::to_string(bw));
+            CHECK(out_a[i] == src[i], "DOD_FOR_BP avx2 mismatch bw=" + std::to_string(bw));
+        }
+    }
+
+    // Test partial tail block counts
+    for (uint16_t cnt : {1, 2, 3, 4, 5, 7, 17, 63, 64, 255, 256, 257, 1023}) {
+        for (uint16_t i = 0; i < cnt; ++i) src[i] = 1000000LL + i * 37 + (rng() % 500);
+        mkdb::BlockMeta m1{}, m2{}, m3{};
+        mkdb::ZoneMapEntry z{};
+        mkdb::encode_for_bp_block(src.data(), cnt, buf.data(), m1, z);
+        mkdb::decode_for_bp_block_avx2(buf.data(), m1, out_a.data());
+        for (uint16_t i = 0; i < cnt; ++i) CHECK(out_a[i] == src[i], "FOR tail mismatch");
+
+        mkdb::encode_delta_for_bp_block(src.data(), cnt, buf.data(), m2, z);
+        mkdb::decode_delta_for_bp_block_avx2(buf.data(), m2, out_a.data());
+        for (uint16_t i = 0; i < cnt; ++i) CHECK(out_a[i] == src[i], "DELTA tail mismatch");
+
+        mkdb::encode_dod_for_bp_block(src.data(), cnt, buf.data(), m3, z);
+        mkdb::decode_dod_for_bp_block_avx2(buf.data(), m3, out_a.data());
+        for (uint16_t i = 0; i < cnt; ++i) CHECK(out_a[i] == src[i], "DOD tail mismatch");
+    }
+}
+
+static void test_scan_and_filter_kernels() {
+    std::mt19937_64 rng(123);
+    const size_t n = 100173; // deliberately unaligned / non-multiple of 64/1024!
+    std::vector<double> price(n);
+    std::vector<int64_t> vol(n);
+    std::vector<uint8_t> sym8(n);
+    std::vector<uint16_t> sym16(n);
+    for (size_t i = 0; i < n; ++i) {
+        price[i] = 50.0 + static_cast<double>(rng() % 50000) * 0.01;
+        vol[i] = 1 + static_cast<int64_t>(rng() % 20000);
+        sym8[i] = static_cast<uint8_t>(rng() % 100);
+        sym16[i] = static_cast<uint16_t>(rng() % 1200);
+    }
+
+    auto s_st = mkdb::scalar_k::scan_stats_f64(price.data(), n);
+    auto av_st = mkdb::autovec_k::scan_stats_f64(price.data(), n);
+    auto x_st = mkdb::avx2_k::scan_stats_f64(price.data(), n);
+    auto m_st = mkdb::mt_k::scan_stats_f64(price.data(), n, 4);
+    CHECK(s_st.count == n && x_st.count == n && m_st.count == n, "scan count mismatch");
+    CHECK_NEAR(av_st.sum, s_st.sum, 1e-11, "autovec sum");
+    CHECK_NEAR(x_st.sum, s_st.sum, 1e-11, "avx2 sum");
+    CHECK_NEAR(m_st.sum, s_st.sum, 1e-11, "mt sum");
+    CHECK(x_st.min_v == s_st.min_v && x_st.max_v == s_st.max_v, "avx2 min/max");
+    CHECK(m_st.min_v == s_st.min_v && m_st.max_v == s_st.max_v, "mt min/max");
+
+    double thr = 275.55;
+    size_t n_words = (n + 63) >> 6;
+    std::vector<uint64_t> mask_s(n_words), mask_x(n_words);
+    for (mkdb::CmpOp op : {mkdb::CmpOp::Eq, mkdb::CmpOp::Ne, mkdb::CmpOp::Lt,
+                           mkdb::CmpOp::Le, mkdb::CmpOp::Gt, mkdb::CmpOp::Ge}) {
+        uint64_t cs = mkdb::scalar_k::filter_count_f64(price.data(), n, op, thr);
+        uint64_t ca = mkdb::autovec_k::filter_count_f64(price.data(), n, op, thr);
+        uint64_t cx = mkdb::avx2_k::filter_count_f64(price.data(), n, op, thr);
+        uint64_t cm = mkdb::mt_k::filter_count_f64(price.data(), n, op, thr, 4);
+        CHECK(cs == ca && cs == cx && cs == cm, std::string("filter_count mismatch op=") + mkdb::cmp_op_name(op));
+        uint64_t ms = mkdb::scalar_k::filter_mask_f64(price.data(), n, op, thr, mask_s.data());
+        uint64_t mx = mkdb::avx2_k::filter_mask_f64(price.data(), n, op, thr, mask_x.data());
+        CHECK(ms == cs && mx == cs, "filter_mask count mismatch");
+        CHECK(mask_s == mask_x, "filter_mask bits mismatch");
+    }
+
+    // Sym u8 + u16 masks + compress_mask_indices
+    uint64_t sc8 = mkdb::scalar_k::filter_sym_u8_count(sym8.data(), n, 7);
+    uint64_t xc8 = mkdb::avx2_k::filter_sym_u8_count(sym8.data(), n, 7);
+    uint64_t mc8 = mkdb::mt_k::filter_sym_u8_count(sym8.data(), n, 7, 4);
+    CHECK(sc8 == xc8 && sc8 == mc8, "sym_u8 count mismatch");
+    mkdb::scalar_k::filter_sym_u8_mask(sym8.data(), n, 7, mask_s.data());
+    mkdb::avx2_k::filter_sym_u8_mask(sym8.data(), n, 7, mask_x.data());
+    CHECK(mask_s == mask_x, "sym_u8 mask mismatch");
+
+    std::vector<uint32_t> idx_s(n), idx_x(n);
+    size_t cs_i = mkdb::scalar_k::compress_mask_indices(mask_s.data(), n, idx_s.data());
+    size_t cx_i = mkdb::avx2_k::compress_mask_indices(mask_x.data(), n, idx_x.data());
+    CHECK(cs_i == sc8 && cx_i == sc8, "compress_mask count mismatch");
+    CHECK(std::equal(idx_s.begin(), idx_s.begin() + cs_i, idx_x.begin()), "compress_mask indices mismatch");
+
+    uint64_t sc16 = mkdb::scalar_k::filter_sym_u16_count(sym16.data(), n, 513);
+    uint64_t xc16 = mkdb::avx2_k::filter_sym_u16_count(sym16.data(), n, 513);
+    CHECK(sc16 == xc16, "sym_u16 count mismatch");
+    mkdb::scalar_k::filter_sym_u16_mask(sym16.data(), n, 513, mask_s.data());
+    mkdb::avx2_k::filter_sym_u16_mask(sym16.data(), n, 513, mask_x.data());
+    CHECK(mask_s == mask_x, "sym_u16 mask mismatch");
+
+    // VWAP
+    auto vs = mkdb::scalar_k::vwap_f64_i64(price.data(), vol.data(), n);
+    auto va = mkdb::autovec_k::vwap_f64_i64(price.data(), vol.data(), n);
+    auto vx = mkdb::avx2_k::vwap_f64_i64(price.data(), vol.data(), n);
+    CHECK_NEAR(va.vwap(), vs.vwap(), 1e-12, "autovec vwap");
+    CHECK_NEAR(vx.vwap(), vs.vwap(), 1e-12, "avx2 vwap");
+
+    mkdb::scalar_k::filter_sym_u8_mask(sym8.data(), n, 7, mask_s.data());
+    auto vms = mkdb::scalar_k::vwap_f64_i64_masked(price.data(), vol.data(), mask_s.data(), n);
+    auto vmx = mkdb::avx2_k::vwap_f64_i64_masked(price.data(), vol.data(), mask_s.data(), n);
+    CHECK(vms.count == sc8 && vmx.count == sc8, "masked vwap count");
+    CHECK_NEAR(vmx.vwap(), vms.vwap(), 1e-12, "masked vwap value");
+}
+
+static void test_rolling_vwap_and_ema() {
+    std::mt19937_64 rng(999);
+    const size_t n = 12345; // crosses drift-reset boundary (4096) multiple times!
+    const size_t W = 73;
+    std::vector<double> price(n);
+    std::vector<int64_t> vol(n);
+    for (size_t i = 0; i < n; ++i) {
+        price[i] = 100.0 + std::sin(i * 0.03) * 20.0 + static_cast<double>(rng() % 200) * 0.01;
+        vol[i] = 10 + static_cast<int64_t>(rng() % 5000);
+    }
+
+    // Naive O(N*W) reference check
+    std::vector<double> out_s(n), out_x(n);
+    mkdb::scalar_k::rolling_vwap_f64_i64(price.data(), vol.data(), n, W, out_s.data());
+    mkdb::avx2_k::rolling_vwap_f64_i64(price.data(), vol.data(), n, W, out_x.data());
+    for (size_t i = 0; i < n; ++i) {
+        size_t s = (i + 1 >= W) ? (i + 1 - W) : 0;
+        double pv = 0.0, vs = 0.0;
+        for (size_t j = s; j <= i; ++j) {
+            pv += price[j] * static_cast<double>(vol[j]);
+            vs += static_cast<double>(vol[j]);
+        }
+        double ref = pv / vs;
+        CHECK_NEAR(out_s[i], ref, 1e-10, "scalar rolling_vwap vs naive");
+        CHECK_NEAR(out_x[i], ref, 1e-10, "avx2 rolling_vwap vs naive");
+    }
+
+    // EMA single-series affine prefix scan vs scalar
+    std::vector<double> ema_s(n), ema_a(n), ema_x(n);
+    auto ds = mkdb::scalar_k::ema_f64(price.data(), n, 0.05, ema_s.data());
+    auto da = mkdb::autovec_k::ema_f64(price.data(), n, 0.05, ema_a.data());
+    auto dx = mkdb::avx2_k::ema_f64(price.data(), n, 0.05, ema_x.data());
+    for (size_t i = 0; i < n; ++i) {
+        CHECK_NEAR(ema_a[i], ema_s[i], 1e-12, "autovec ema");
+        CHECK_NEAR(ema_x[i], ema_s[i], 1e-11, "avx2 affine-scan ema");
+    }
+    CHECK_NEAR(dx.last, ds.last, 1e-11, "ema last");
+    CHECK_NEAR(dx.sum, ds.sum, 1e-10, "ema sum");
+    CHECK_NEAR(da.min_v, ds.min_v, 1e-11, "ema min");
+
+    // Batched 4-series EMA
+    const double* xp[4] = {price.data(), price.data() + 100, price.data() + 200, price.data() + 300};
+    std::vector<double> bo_s[4], bo_x[4];
+    double* os[4]; double* ox[4];
+    for (int k = 0; k < 4; ++k) {
+        bo_s[k].resize(1000); bo_x[k].resize(1000);
+        os[k] = bo_s[k].data(); ox[k] = bo_x[k].data();
+    }
+    mkdb::scalar_k::ema_batch4_f64(xp, 1000, 0.1, os);
+    mkdb::avx2_k::ema_batch4_f64(xp, 1000, 0.1, ox);
+    for (int k = 0; k < 4; ++k) {
+        for (size_t i = 0; i < 1000; ++i) {
+            CHECK_NEAR(ox[k][i], os[k][i], 1e-12, "ema_batch4 mismatch");
+        }
+    }
+}
+
+static void test_end_to_end_tables_aj_ohlcv_parted_and_dsl() {
+    std::string dir = "build/test_data";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    {
+    mkdb::GenConfig cfg;
+    cfg.data_dir = dir;
+    cfg.trade_rows = 50000;
+    cfg.quote_rows = 15000;
+    cfg.num_syms = 12;
+    cfg.seed = 777;
+    cfg.build_parted = true;
+    mkdb::generate_market_data(cfg, false);
+
+    mkdb::Database db;
+    db.mount("trades", dir + "/trades");
+    db.mount("quotes", dir + "/quotes");
+    db.mount("trades_parted", dir + "/trades_parted");
+
+    const mkdb::Table& trades = db.table("trades");
+    const mkdb::Table& quotes = db.table("quotes");
+    CHECK(db.table("trades_parted").is_parted(), "trades_parted must have parted flag");
+
+    // Binary search on compressed DELTA_FOR_BP ts column
+    const auto& ts_col = trades.column("ts");
+    int64_t mid_ts = ts_col.get_i64_at(25000, mkdb::Backend::Avx2);
+    uint64_t lb = ts_col.lower_bound_i64(mid_ts, mkdb::Backend::Avx2);
+    uint64_t ub = ts_col.upper_bound_i64(mid_ts, mkdb::Backend::Avx2);
+    CHECK(lb <= 25000 && ub > 25000, "binary search on DELTA_FOR_BP failed");
+    CHECK(ts_col.get_i64_at(lb) == mid_ts, "lower_bound value mismatch");
+    if (lb > 0) CHECK(ts_col.get_i64_at(lb - 1) < mid_ts, "lower_bound predecessor mismatch");
+
+    // Epoch-ns int64 stats check (must NOT overflow cvti64_to_pd_fast bias!)
+    auto ts_s = mkdb::k_scan_stats_i64_col(ts_col, 0, trades.row_count(), mkdb::Backend::Scalar);
+    auto ts_x = mkdb::k_scan_stats_i64_col(ts_col, 0, trades.row_count(), mkdb::Backend::Avx2);
+    auto ts_m = mkdb::k_scan_stats_i64_col(ts_col, 0, trades.row_count(), mkdb::Backend::MtAvx2);
+    CHECK(ts_s.min_v == ts_x.min_v && ts_s.max_v == ts_x.max_v, "ts min/max mismatch");
+    CHECK(ts_s.min_v == ts_m.min_v && ts_s.max_v == ts_m.max_v, "ts mt min/max mismatch");
+    CHECK_NEAR(ts_x.sum, ts_s.sum, 1e-12, "ts epoch sum mismatch");
+
+    // Zone-map filter count on ts
+    int64_t t_lo = ts_col.get_i64_at(10000);
+    int64_t t_hi = ts_col.get_i64_at(35000);
+    uint64_t fc_s = mkdb::k_filter_i64_col_count(ts_col, mkdb::CmpOp::Ge, t_lo, t_hi, true, mkdb::Backend::Scalar);
+    uint64_t fc_x = mkdb::k_filter_i64_col_count(ts_col, mkdb::CmpOp::Ge, t_lo, t_hi, true, mkdb::Backend::Avx2);
+    uint64_t fc_m = mkdb::k_filter_i64_col_count(ts_col, mkdb::CmpOp::Ge, t_lo, t_hi, true, mkdb::Backend::MtAvx2);
+    CHECK(fc_s == 25001 && fc_x == 25001 && fc_m == 25001, "ts BETWEEN count mismatch");
+
+    // OHLCV parity (Scalar vs AVX2)
+    auto bars_s = mkdb::k_ohlcv_bars(trades, 60000000000LL, false, -1, 0, trades.row_count(), mkdb::Backend::Scalar);
+    auto bars_x = mkdb::k_ohlcv_bars(trades, 60000000000LL, false, -1, 0, trades.row_count(), mkdb::Backend::Avx2);
+    CHECK(bars_s.size() == bars_x.size() && !bars_s.empty(), "ohlcv bar count mismatch");
+    uint64_t bar_trades_sum = 0;
+    for (size_t i = 0; i < bars_s.size(); ++i) {
+        CHECK(bars_s[i].bar_ts == bars_x[i].bar_ts && bars_s[i].trades == bars_x[i].trades, "ohlcv bar meta");
+        CHECK(bars_s[i].open == bars_x[i].open && bars_s[i].close == bars_x[i].close, "ohlcv open/close");
+        CHECK(bars_s[i].high == bars_x[i].high && bars_s[i].low == bars_x[i].low, "ohlcv high/low");
+        CHECK_NEAR(bars_x[i].vwap(), bars_s[i].vwap(), 1e-12, "ohlcv vwap");
+        bar_trades_sum += bars_s[i].trades;
+    }
+    CHECK(bar_trades_sum == trades.row_count(), "ohlcv total trades mismatch");
+
+    // ASOF Join parity (Scalar vs AVX2 vs brute-force)
+    std::vector<mkdb::AjRow> aj_rows_s, aj_rows_x;
+    auto aj_s = mkdb::k_asof_join(trades, quotes, -1, 500, &aj_rows_s, mkdb::Backend::Scalar);
+    auto aj_x = mkdb::k_asof_join(trades, quotes, -1, 500, &aj_rows_x, mkdb::Backend::Avx2);
+    CHECK(aj_s.matched == aj_x.matched && aj_s.unmatched == aj_x.unmatched, "aj matched count mismatch");
+    CHECK(aj_s.matched + aj_s.unmatched == trades.row_count(), "aj total rows");
+    CHECK_NEAR(aj_x.avg_mid(), aj_s.avg_mid(), 1e-12, "aj avg_mid");
+    CHECK_NEAR(aj_x.avg_spread(), aj_s.avg_spread(), 1e-12, "aj avg_spread");
+    CHECK_NEAR(aj_x.avg_eff_half(), aj_s.avg_eff_half(), 1e-12, "aj avg_eff_half");
+    CHECK(aj_rows_s.size() == aj_rows_x.size(), "aj sample rows size");
+    for (size_t i = 0; i < aj_rows_s.size(); ++i) {
+        CHECK(aj_rows_s[i].ts == aj_rows_x[i].ts && aj_rows_s[i].bid == aj_rows_x[i].bid, "aj sample row mismatch");
+    }
+
+    // Query DSL + parted `p#` parity
+    auto r1 = mkdb::run_query(db, "SELECT count(), sum(price * volume) / sum(volume) AS vwap FROM trades WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+    auto r2 = mkdb::run_query(db, "SELECT count(), vwap() FROM trades_parted WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+    CHECK(r1.rows_matched == r2.rows_matched && r1.rows_matched > 0, "parted vs time-sorted count");
+    CHECK(r1.rows[0][1] == r2.rows[0][1], "parted vs time-sorted vwap mismatch: " + r1.rows[0][1] + " vs " + r2.rows[0][1]);
+
+    // Check other DSL forms parse and run cleanly
+    auto r3 = mkdb::run_query(db, "SELECT ohlcv(1m) FROM trades WHERE sym = 'MSFT' LIMIT 5", mkdb::Backend::Avx2);
+    CHECK(!r3.rows.empty(), "ohlcv DSL empty");
+    auto r4 = mkdb::run_query(db, "SELECT ohlcv(5m) BY sym FROM trades LIMIT 10", mkdb::Backend::Avx2);
+    CHECK(!r4.rows.empty(), "ohlcv BY sym DSL empty");
+    auto r5 = mkdb::run_query(db, "SELECT rolling_vwap(50) FROM trades WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+    CHECK(!r5.rows.empty(), "rolling_vwap DSL empty");
+    auto r6 = mkdb::run_query(db, "SELECT ema(0.05) FROM trades WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+    CHECK(!r6.rows.empty(), "ema DSL empty");
+    auto r7 = mkdb::run_query(db, "SELECT count(), avg_spread(), avg_eff_half() FROM aj(trades, quotes) WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+    CHECK(!r7.rows.empty(), "aj DSL empty");
+
+    // Verify independent quote dictionary remapping in AJ!
+    std::string q2_dir = dir + "/quotes_rev";
+    fs::create_directories(q2_dir);
+    {
+        std::vector<int64_t> qts = {100, 150, 200};
+        std::vector<uint8_t> qsym = {0, 1, 0}; // 0=MSFT, 1=AAPL (REVERSED vs trades!)
+        std::vector<double> qbid = {400.0, 150.0, 401.0};
+        std::vector<double> qask = {400.1, 150.2, 401.1};
+        mkdb::SymbolDictionary qdict;
+        qdict.intern("MSFT"); qdict.intern("AAPL");
+        qdict.save(q2_dir + "/sym.dict");
+        mkdb::RawColumnWriter cw_ts(q2_dir + "/ts.col", mkdb::DType::TimestampNs, 3, mkdb::kColFlagSorted);
+        cw_ts.write_rows(qts.data(), 3); cw_ts.finalize();
+        mkdb::RawColumnWriter cw_s(q2_dir + "/sym.col", mkdb::DType::Symbol, 3, 0, 1);
+        cw_s.write_rows(qsym.data(), 3); cw_s.finalize();
+        mkdb::RawColumnWriter cw_b(q2_dir + "/bid.col", mkdb::DType::Double, 3);
+        cw_b.write_rows(qbid.data(), 3); cw_b.finalize();
+        mkdb::RawColumnWriter cw_a(q2_dir + "/ask.col", mkdb::DType::Double, 3);
+        cw_a.write_rows(qask.data(), 3); cw_a.finalize();
+        std::vector<mkdb::TableColDesc> desc(4);
+        std::memset(desc.data(), 0, sizeof(mkdb::TableColDesc) * 4);
+        std::strcpy(desc[0].name, "ts"); desc[0].dtype = (uint8_t)mkdb::DType::TimestampNs; desc[0].flags = mkdb::kColFlagSorted;
+        std::strcpy(desc[1].name, "sym"); desc[1].dtype = (uint8_t)mkdb::DType::Symbol; desc[1].encoding = (uint8_t)mkdb::Encoding::Dict; desc[1].code_width = 1;
+        std::strcpy(desc[2].name, "bid"); desc[2].dtype = (uint8_t)mkdb::DType::Double;
+        std::strcpy(desc[3].name, "ask"); desc[3].dtype = (uint8_t)mkdb::DType::Double;
+        mkdb::Table::write_manifest(q2_dir, 3, 0, desc);
+
+        std::string t2_dir = dir + "/trades_fwd";
+        fs::create_directories(t2_dir);
+        std::vector<int64_t> tts = {90, 120, 150, 210};
+        std::vector<uint8_t> tsym = {0, 1, 0, 1}; // 0=AAPL, 1=MSFT
+        std::vector<double> tp = {149.9, 400.05, 150.1, 401.05};
+        mkdb::SymbolDictionary tdict;
+        tdict.intern("AAPL"); tdict.intern("MSFT");
+        tdict.save(t2_dir + "/sym.dict");
+        mkdb::RawColumnWriter tw_ts(t2_dir + "/ts.col", mkdb::DType::TimestampNs, 4, mkdb::kColFlagSorted);
+        tw_ts.write_rows(tts.data(), 4); tw_ts.finalize();
+        mkdb::RawColumnWriter tw_s(t2_dir + "/sym.col", mkdb::DType::Symbol, 4, 0, 1);
+        tw_s.write_rows(tsym.data(), 4); tw_s.finalize();
+        mkdb::RawColumnWriter tw_p(t2_dir + "/price.col", mkdb::DType::Double, 4);
+        tw_p.write_rows(tp.data(), 4); tw_p.finalize();
+        std::vector<mkdb::TableColDesc> tdesc(3);
+        std::memset(tdesc.data(), 0, sizeof(mkdb::TableColDesc) * 3);
+        std::strcpy(tdesc[0].name, "ts"); tdesc[0].dtype = (uint8_t)mkdb::DType::TimestampNs; tdesc[0].flags = mkdb::kColFlagSorted;
+        std::strcpy(tdesc[1].name, "sym"); tdesc[1].dtype = (uint8_t)mkdb::DType::Symbol; tdesc[1].encoding = (uint8_t)mkdb::Encoding::Dict; tdesc[1].code_width = 1;
+        std::strcpy(tdesc[2].name, "price"); tdesc[2].dtype = (uint8_t)mkdb::DType::Double;
+        mkdb::Table::write_manifest(t2_dir, 4, 0, tdesc);
+
+        mkdb::Table t2 = mkdb::Table::open(t2_dir);
+        mkdb::Table q2 = mkdb::Table::open(q2_dir);
+        std::vector<mkdb::AjRow> out;
+        auto s = mkdb::k_asof_join(t2, q2, -1, 10, &out, mkdb::Backend::Avx2);
+        CHECK(s.matched == 3 && s.unmatched == 1, "rev-dict aj matched count");
+        CHECK(out[0].matched == 0, "trade@90 before any quote");
+        CHECK(out[1].matched == 1 && out[1].bid == 400.0, "trade@120 MSFT -> quote@100 MSFT");
+        CHECK(out[2].matched == 1 && out[2].bid == 150.0, "trade@150 AAPL -> exact quote@150 AAPL");
+        CHECK(out[3].matched == 1 && out[3].bid == 401.0, "trade@210 MSFT -> quote@200 MSFT");
+    }
+    } // close scope so Windows MapViewOfFile handles unmap before remove_all
+
+    fs::remove_all(dir);
+}
+
+static int dump_parity_fixture(const std::string& out_dir) {
+    fs::create_directories(out_dir);
+    mkdb::GenConfig cfg;
+    cfg.data_dir = out_dir;
+    cfg.trade_rows = 20000;
+    cfg.quote_rows = 5000;
+    cfg.num_syms = 5;
+    cfg.seed = 2026;
+    mkdb::generate_market_data(cfg, false);
+
+    mkdb::Table trades = mkdb::Table::open(out_dir + "/trades");
+    mkdb::Table quotes = mkdb::Table::open(out_dir + "/quotes");
+    size_t nt = trades.row_count(), nq = quotes.row_count();
+
+    std::vector<int64_t> tts(nt), tvol(nt), qts(nq);
+    mkdb::k_decode_i64_range(trades.column("ts"), 0, nt, tts.data(), mkdb::Backend::Avx2);
+    mkdb::k_decode_i64_range(trades.column("volume"), 0, nt, tvol.data(), mkdb::Backend::Avx2);
+    mkdb::k_decode_i64_range(quotes.column("ts"), 0, nq, qts.data(), mkdb::Backend::Avx2);
+
+    const double* tp = trades.column("price").as_double();
+    const auto& tsdict = trades.column("sym").dict();
+    const auto& qsdict = quotes.column("sym").dict();
+
+    {
+        std::ofstream f(out_dir + "/trades.csv");
+        f << "ts,sym,price,volume\n";
+        f.precision(17);
+        for (size_t i = 0; i < nt; ++i) {
+            f << tts[i] << "," << tsdict.get(trades.column("sym").get_sym_code_at(i))
+              << "," << tp[i] << "," << tvol[i] << "\n";
+        }
+    }
+    {
+        std::ofstream f(out_dir + "/quotes.csv");
+        f << "ts,sym,bid,ask\n";
+        f.precision(17);
+        const double* qb = quotes.column("bid").as_double();
+        const double* qa = quotes.column("ask").as_double();
+        for (size_t i = 0; i < nq; ++i) {
+            f << qts[i] << "," << qsdict.get(quotes.column("sym").get_sym_code_at(i))
+              << "," << qb[i] << "," << qa[i] << "\n";
+        }
+    }
+    // Emit C++ reference outputs
+    auto vw = mkdb::k_vwap_col_f64_i64(tp, trades.column("volume"), 0, nt, mkdb::Backend::Avx2);
+    auto rvw = mkdb::k_rolling_vwap_col(tp, trades.column("volume"), 0, nt, 50, nullptr, mkdb::Backend::Avx2);
+    auto ema = mkdb::k_ema_f64(tp, nt, 0.05, nullptr, mkdb::Backend::Avx2);
+    auto bars = mkdb::k_ohlcv_bars(trades, 1000000000000LL, false, -1, 0, nt, mkdb::Backend::Avx2); // 1000s bars
+    auto aj = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::Avx2);
+    {
+        std::ofstream f(out_dir + "/cpp_expected.json");
+        f.precision(17);
+        f << "{\n"
+          << "  \"vwap\": " << vw.vwap() << ",\n"
+          << "  \"rolling_vwap_50_sum\": " << rvw.sum << ",\n"
+          << "  \"rolling_vwap_50_last\": " << rvw.last << ",\n"
+          << "  \"ema_005_sum\": " << ema.sum << ",\n"
+          << "  \"ema_005_last\": " << ema.last << ",\n"
+          << "  \"ohlcv_bars\": " << bars.size() << ",\n"
+          << "  \"ohlcv_bar0_open\": " << bars[0].open << ",\n"
+          << "  \"ohlcv_bar0_high\": " << bars[0].high << ",\n"
+          << "  \"ohlcv_bar0_low\": " << bars[0].low << ",\n"
+          << "  \"ohlcv_bar0_close\": " << bars[0].close << ",\n"
+          << "  \"ohlcv_bar0_vol\": " << bars[0].volume << ",\n"
+          << "  \"aj_matched\": " << aj.matched << ",\n"
+          << "  \"aj_unmatched\": " << aj.unmatched << ",\n"
+          << "  \"aj_avg_mid\": " << aj.avg_mid() << ",\n"
+          << "  \"aj_avg_spread\": " << aj.avg_spread() << ",\n"
+          << "  \"aj_avg_eff_half\": " << aj.avg_eff_half() << "\n"
+          << "}\n";
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--dump-fixture") {
+        return dump_parity_fixture(argv[2]);
+    }
+    std::cout << "CPU: " << mkdb::format_cpu_features(mkdb::detect_cpu_features()) << "\n";
+    run_test("codec_all_bit_widths_and_tails", test_codec_all_bit_widths);
+    run_test("scan_filter_mask_vwap_kernels", test_scan_and_filter_kernels);
+    run_test("rolling_vwap_and_ema_affine_scan", test_rolling_vwap_and_ema);
+    run_test("end_to_end_tables_aj_ohlcv_parted_dsl", test_end_to_end_tables_aj_ohlcv_parted_and_dsl);
+    std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return g_failed == 0 ? 0 : 1;
+}

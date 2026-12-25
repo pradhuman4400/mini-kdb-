@@ -1,0 +1,142 @@
+#include "mkdb/cpu_features.hpp"
+#include "mkdb/generator.hpp"
+#include "mkdb/query.hpp"
+#include "mkdb/platform.hpp"
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+
+static void print_usage() {
+    std::cout
+        << "mkdb - Mini-kdb+ Columnar Time-Series Engine (SIMD AVX2 / mmap)\n\n"
+        << "Usage:\n"
+        << "  mkdb --generate [--data DIR] [--rows N] [--quotes M] [--syms S] [--parted]\n"
+        << "  mkdb --info     [--data DIR]\n"
+        << "  mkdb --exec SQL [--data DIR] [--backend scalar|autovec|avx2|avx512|mt]\n"
+        << "  mkdb            [--data DIR] [--backend avx2]   (interactive REPL)\n\n"
+        << "REPL commands:\n"
+        << "  \\schema, \\info, \\cpu, \\mode <backend>, \\explain <sql>, \\help, \\quit\n"
+        << "Example queries:\n"
+        << "  SELECT count(), min(price), max(price), avg(price), vwap() FROM trades\n"
+        << "  SELECT vwap() FROM trades WHERE sym = 'AAPL'\n"
+        << "  SELECT ohlcv(1m) FROM trades WHERE sym = 'AAPL' LIMIT 10\n"
+        << "  SELECT rolling_vwap(100) FROM trades WHERE sym = 'AAPL'\n"
+        << "  SELECT ema(0.05) FROM trades WHERE sym = 'AAPL'\n"
+        << "  SELECT count(), avg_spread(), avg_eff_half() FROM aj(trades, quotes)\n";
+}
+
+static void mount_all(mkdb::Database& db, const std::string& data_dir) {
+    for (const char* name : {"trades", "quotes", "trades_parted"}) {
+        std::string p = (fs::path(data_dir) / name).string();
+        if (mkdb::file_exists((fs::path(p) / "table.meta").string())) {
+            db.mount(name, p);
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    std::string data_dir = "data";
+    std::string exec_sql;
+    bool do_gen = false;
+    bool do_info = false;
+    bool build_parted = false;
+    uint64_t rows = 100000000ULL;
+    uint64_t quotes = 20000000ULL;
+    uint32_t syms = 100;
+    mkdb::Backend backend = mkdb::Backend::Avx2;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--help" || a == "-h") { print_usage(); return 0; }
+        else if (a == "--generate") do_gen = true;
+        else if (a == "--info") do_info = true;
+        else if (a == "--parted") build_parted = true;
+        else if (a == "--data" && i + 1 < argc) data_dir = argv[++i];
+        else if (a == "--rows" && i + 1 < argc) rows = std::stoull(argv[++i]);
+        else if (a == "--quotes" && i + 1 < argc) quotes = std::stoull(argv[++i]);
+        else if (a == "--syms" && i + 1 < argc) syms = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--exec" && i + 1 < argc) exec_sql = argv[++i];
+        else if (a == "--backend" && i + 1 < argc) backend = mkdb::parse_backend(argv[++i]);
+        else { std::cerr << "Unknown arg: " << a << "\n"; print_usage(); return 1; }
+    }
+
+    const auto& cpu = mkdb::detect_cpu_features();
+    try {
+        if (do_gen) {
+            mkdb::GenConfig cfg;
+            cfg.data_dir = data_dir;
+            cfg.trade_rows = rows;
+            cfg.quote_rows = quotes;
+            cfg.num_syms = syms;
+            cfg.build_parted = build_parted;
+            mkdb::generate_market_data(cfg, true);
+            mkdb::Database db;
+            mount_all(db, data_dir);
+            for (const auto& nm : db.names()) std::cout << "\n" << db.table(nm).describe();
+            return 0;
+        }
+
+        mkdb::Database db;
+        mount_all(db, data_dir);
+        if (db.names().empty()) {
+            std::cerr << "No tables found in '" << data_dir << "'. Run: mkdb --generate --data " << data_dir << "\n";
+            return 1;
+        }
+
+        if (do_info) {
+            std::cout << "CPU: " << mkdb::format_cpu_features(cpu) << "\n\n";
+            for (const auto& nm : db.names()) std::cout << db.table(nm).describe() << "\n";
+            return 0;
+        }
+
+        if (!exec_sql.empty()) {
+            auto r = mkdb::run_query(db, exec_sql, backend);
+            std::cout << r.format_table() << r.format_metrics();
+            return 0;
+        }
+
+        // Interactive REPL
+        std::cout << "mkdb v1.0 | CPU: " << mkdb::format_cpu_features(cpu) << "\n";
+        std::cout << "Mounted tables:";
+        for (const auto& nm : db.names()) std::cout << " " << nm << "(" << db.table(nm).row_count() << ")";
+        std::cout << "\nType \\help for commands, \\quit to exit.\n\n";
+
+        std::string line;
+        while (true) {
+            std::cout << "mkdb[" << mkdb::backend_name(backend) << "]> " << std::flush;
+            if (!std::getline(std::cin, line)) break;
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            line = line.substr(first);
+            if (line == "\\quit" || line == "\\q" || line == "exit") break;
+            if (line == "\\help") { print_usage(); continue; }
+            if (line == "\\cpu") { std::cout << mkdb::format_cpu_features(cpu) << "\n"; continue; }
+            if (line == "\\schema" || line == "\\info") {
+                for (const auto& nm : db.names()) std::cout << db.table(nm).describe() << "\n";
+                continue;
+            }
+            if (line.rfind("\\mode ", 0) == 0) {
+                backend = mkdb::parse_backend(line.substr(6));
+                std::cout << "Switched backend to " << mkdb::backend_name(mkdb::resolve_backend(backend)) << "\n";
+                continue;
+            }
+            if (line.rfind("\\explain ", 0) == 0) {
+                auto r = mkdb::run_query(db, line.substr(9), backend);
+                std::cout << r.plan_text << r.format_table() << r.format_metrics();
+                continue;
+            }
+            try {
+                auto r = mkdb::run_query(db, line, backend);
+                std::cout << r.format_table() << r.format_metrics();
+            } catch (const std::exception& e) {
+                std::cerr << "Error: " << e.what() << "\n";
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Fatal: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}

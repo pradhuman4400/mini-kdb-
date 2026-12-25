@@ -1,0 +1,26 @@
+# Generated datasets (~1.9 GB)
+data/
+
+# Build artifacts & compiled binaries
+build/
+bin/
+*.o
+*.obj
+*.exe
+*.out
+*.a
+*.lib
+*.dll
+*.so
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Temporary / editor files
+.vscode/
+.idea/
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
