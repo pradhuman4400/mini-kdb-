@@ -338,8 +338,8 @@ void RawColumnWriter::finalize() {
 // ======================== EncodedColumnWriter ========================
 
 EncodedColumnWriter::EncodedColumnWriter(const std::string& path, DType dtype, Encoding enc,
-                                         uint64_t row_count, uint32_t flags)
-    : path_(path), dtype_(dtype), enc_(enc), row_count_(row_count), flags_(flags) {
+                                         uint64_t row_count, uint32_t flags, double scale)
+    : path_(path), dtype_(dtype), enc_(enc), row_count_(row_count), flags_(flags), scale_(scale) {
     data_offset_ = kPageSize;
     block_buf_.reserve(kBlockSize);
     scratch_.resize(kBlockSize * sizeof(uint64_t) + 64);
@@ -464,7 +464,7 @@ void EncodedColumnWriter::finalize() {
     hdr.compressed_bytes = payload_bytes_ + metas_.size() * sizeof(BlockMeta) + zones_.size() * sizeof(ZoneMapEntry);
     hdr.global_min.i64 = gmin_i64_;
     hdr.global_max.i64 = gmax_i64_;
-    hdr.scale = 1.0;
+    hdr.scale = scale_;
     hdr.checksum = fnv1a_64(&hdr, offsetof(ColumnHeader, checksum));
 
     std::fseek(fp_, 0, SEEK_SET);

@@ -16,6 +16,7 @@ struct GenConfig {
     Encoding    vol_encoding = Encoding::ForBp;
     bool        uncompressed = false; // if true, writes RAW ts and RAW volume
     bool        build_parted = false;
+    bool        scaled_price = false; // if true, also writes trades_dec with Decimal64 price_cents (FOR_BP)
 };
 
 void generate_market_data(const GenConfig& cfg, bool verbose = true);

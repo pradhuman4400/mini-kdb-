@@ -60,21 +60,33 @@ inline __m256d cmp_pd_vec(__m256d a, __m256d b) {
 
 template <CmpOp Op>
 inline uint64_t filter_count_f64_impl(const double* data, size_t n, double val) {
+    // Branchless SIMD lane-accumulator counting (no per-iteration movemask/popcnt GPR stall!).
+    // cmp_pd_vec returns 0xFFFFFFFFFFFFFFFF (-1) for true, 0 for false.
+    // Subtracting -1 adds +1 to each 64-bit lane counter in parallel!
     const __m256d thr = _mm256_set1_pd(val);
-    uint64_t cnt = 0;
+    __m256i c0 = _mm256_setzero_si256();
+    __m256i c1 = _mm256_setzero_si256();
+    __m256i c2 = _mm256_setzero_si256();
+    __m256i c3 = _mm256_setzero_si256();
     size_t i = 0;
     for (; i + 16 <= n; i += 16) {
-        int m0 = _mm256_movemask_pd(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 0),  thr));
-        int m1 = _mm256_movemask_pd(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 4),  thr));
-        int m2 = _mm256_movemask_pd(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 8),  thr));
-        int m3 = _mm256_movemask_pd(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 12), thr));
-        uint32_t combined = static_cast<uint32_t>(m0 | (m1 << 4) | (m2 << 8) | (m3 << 12));
-        cnt += static_cast<uint64_t>(_mm_popcnt_u32(combined));
+        __m256i m0 = _mm256_castpd_si256(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 0),  thr));
+        __m256i m1 = _mm256_castpd_si256(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 4),  thr));
+        __m256i m2 = _mm256_castpd_si256(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 8),  thr));
+        __m256i m3 = _mm256_castpd_si256(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i + 12), thr));
+        c0 = _mm256_sub_epi64(c0, m0);
+        c1 = _mm256_sub_epi64(c1, m1);
+        c2 = _mm256_sub_epi64(c2, m2);
+        c3 = _mm256_sub_epi64(c3, m3);
     }
     for (; i + 4 <= n; i += 4) {
-        int m = _mm256_movemask_pd(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i), thr));
-        cnt += static_cast<uint64_t>(_mm_popcnt_u32(static_cast<uint32_t>(m)));
+        __m256i m0 = _mm256_castpd_si256(cmp_pd_vec<Op>(_mm256_loadu_pd(data + i), thr));
+        c0 = _mm256_sub_epi64(c0, m0);
     }
+    __m256i sum_v = _mm256_add_epi64(_mm256_add_epi64(c0, c1), _mm256_add_epi64(c2, c3));
+    alignas(32) uint64_t lanes[4];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), sum_v);
+    uint64_t cnt = lanes[0] + lanes[1] + lanes[2] + lanes[3];
     for (; i < n; ++i) {
         double v = data[i];
         bool ok = false;
@@ -1221,6 +1233,340 @@ void batch_aj_accum(const double* price, const double* bid, const double* ask,
         acc.spread_sum += spr;
         acc.eff_half_sum += diff;
     }
+}
+
+// Seeded 4-wide affine prefix-scan EMA: computes y[i] = alpha*x[i] + (1-alpha)*y[i-1] with y[-1] = y_init.
+EmaDigest ema_f64_seeded(const double* price, size_t n, double alpha, double y_init, double* out_opt) {
+    EmaDigest d;
+    if (n == 0) return d;
+    const double b = 1.0 - alpha;
+    const double b2 = b * b, b3 = b2 * b, b4 = b2 * b2;
+    const __m256d va = _mm256_set1_pd(alpha);
+    const __m256d vb_lo = _mm256_set_pd(b, 0.0, b, 0.0);
+    const __m256d vb_hi = _mm256_set_pd(b2, b, 0.0, 0.0);
+    const __m256d vbp = _mm256_set_pd(b4, b3, b2, b);
+
+    double y_prev = y_init;
+    __m256d vsum = _mm256_setzero_pd();
+    __m256d vmin = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+    __m256d vmax = _mm256_set1_pd(-std::numeric_limits<double>::infinity());
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d v = _mm256_mul_pd(va, _mm256_loadu_pd(price + i));
+        __m256d s1 = _mm256_unpacklo_pd(_mm256_setzero_pd(), v);
+        v = _mm256_fmadd_pd(vb_lo, s1, v);
+        __m256d c1 = _mm256_permute4x64_pd(v, 0x55);
+        v = _mm256_fmadd_pd(vb_hi, c1, v);
+        v = _mm256_fmadd_pd(_mm256_set1_pd(y_prev), vbp, v);
+        if (out_opt) _mm256_storeu_pd(out_opt + i, v);
+        vsum = _mm256_add_pd(vsum, v);
+        vmin = _mm256_min_pd(vmin, v);
+        vmax = _mm256_max_pd(vmax, v);
+        y_prev = _mm_cvtsd_f64(_mm256_extractf128_pd(_mm256_permute4x64_pd(v, 0xFF), 0));
+    }
+    double sum_s = hsum_pd(vsum);
+    double mn_s = hmin_pd(vmin);
+    double mx_s = hmax_pd(vmax);
+    for (; i < n; ++i) {
+        y_prev = alpha * price[i] + b * y_prev;
+        if (out_opt) out_opt[i] = y_prev;
+        sum_s += y_prev;
+        if (y_prev < mn_s) mn_s = y_prev;
+        if (y_prev > mx_s) mx_s = y_prev;
+    }
+    d.count = n; d.sum = sum_s; d.min_v = mn_s; d.max_v = mx_s; d.last = y_prev;
+    return d;
+}
+
+// Compute exact chunk affine transform: y_end = mul * y_in + add (where mul = (1-alpha)^n).
+EmaAffineSummary ema_affine_summary(const double* price, size_t n, double alpha) {
+    const double b = 1.0 - alpha;
+    EmaDigest d = ema_f64_seeded(price, n, alpha, 0.0, nullptr);
+    double mul = std::pow(b, static_cast<double>(n));
+    return {mul, d.last};
+}
+
+// Single-pass fused stats + shifted variance + optional VWAP!
+FullAggResult full_agg_f64_i64(const double* price, const int64_t* vol, size_t n, double ref, bool with_vol) {
+    FullAggResult r;
+    r.ref = ref;
+    if (n == 0) return r;
+    const __m256d vref = _mm256_set1_pd(ref);
+    __m256d sum0 = _mm256_setzero_pd(), sum1 = _mm256_setzero_pd();
+    __m256d sd0 = _mm256_setzero_pd(), sd1 = _mm256_setzero_pd();
+    __m256d sd20 = _mm256_setzero_pd(), sd21 = _mm256_setzero_pd();
+    __m256d mn0 = _mm256_set1_pd(price[0]), mn1 = mn0;
+    __m256d mx0 = mn0, mx1 = mn0;
+    __m256d pv0 = _mm256_setzero_pd(), pv1 = _mm256_setzero_pd();
+    __m256d vs0 = _mm256_setzero_pd(), vs1 = _mm256_setzero_pd();
+
+    size_t i = 0;
+    if (with_vol && vol) {
+        for (; i + 8 <= n; i += 8) {
+            __m256d p0 = _mm256_loadu_pd(price + i);
+            __m256d p1 = _mm256_loadu_pd(price + i + 4);
+            __m256d v0 = cvti64_to_pd_fast(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vol + i)));
+            __m256d v1 = cvti64_to_pd_fast(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vol + i + 4)));
+            __m256d d0 = _mm256_sub_pd(p0, vref);
+            __m256d d1 = _mm256_sub_pd(p1, vref);
+            sum0 = _mm256_add_pd(sum0, p0); sum1 = _mm256_add_pd(sum1, p1);
+            sd0 = _mm256_add_pd(sd0, d0);   sd1 = _mm256_add_pd(sd1, d1);
+            sd20 = _mm256_fmadd_pd(d0, d0, sd20); sd21 = _mm256_fmadd_pd(d1, d1, sd21);
+            mn0 = _mm256_min_pd(mn0, p0); mn1 = _mm256_min_pd(mn1, p1);
+            mx0 = _mm256_max_pd(mx0, p0); mx1 = _mm256_max_pd(mx1, p1);
+            pv0 = _mm256_fmadd_pd(p0, v0, pv0); pv1 = _mm256_fmadd_pd(p1, v1, pv1);
+            vs0 = _mm256_add_pd(vs0, v0);       vs1 = _mm256_add_pd(vs1, v1);
+        }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            __m256d p0 = _mm256_loadu_pd(price + i);
+            __m256d p1 = _mm256_loadu_pd(price + i + 4);
+            __m256d d0 = _mm256_sub_pd(p0, vref);
+            __m256d d1 = _mm256_sub_pd(p1, vref);
+            sum0 = _mm256_add_pd(sum0, p0); sum1 = _mm256_add_pd(sum1, p1);
+            sd0 = _mm256_add_pd(sd0, d0);   sd1 = _mm256_add_pd(sd1, d1);
+            sd20 = _mm256_fmadd_pd(d0, d0, sd20); sd21 = _mm256_fmadd_pd(d1, d1, sd21);
+            mn0 = _mm256_min_pd(mn0, p0); mn1 = _mm256_min_pd(mn1, p1);
+            mx0 = _mm256_max_pd(mx0, p0); mx1 = _mm256_max_pd(mx1, p1);
+        }
+    }
+    double sum = hsum_pd(_mm256_add_pd(sum0, sum1));
+    double sd  = hsum_pd(_mm256_add_pd(sd0, sd1));
+    double sd2 = hsum_pd(_mm256_add_pd(sd20, sd21));
+    double mn  = hmin_pd(_mm256_min_pd(mn0, mn1));
+    double mx  = hmax_pd(_mm256_max_pd(mx0, mx1));
+    double pv  = hsum_pd(_mm256_add_pd(pv0, pv1));
+    double vs  = hsum_pd(_mm256_add_pd(vs0, vs1));
+    for (; i < n; ++i) {
+        double p = price[i];
+        double d = p - ref;
+        sum += p; sd += d; sd2 += d * d;
+        if (p < mn) mn = p;
+        if (p > mx) mx = p;
+        if (with_vol && vol) {
+            double v = static_cast<double>(vol[i]);
+            pv += p * v; vs += v;
+        }
+    }
+    r.sum = sum; r.sum_d = sd; r.sum_d2 = sd2;
+    r.min_v = mn; r.max_v = mx; r.pv_sum = pv; r.vol_sum = vs;
+    r.count = n;
+    return r;
+}
+
+FullAggResult full_agg_col_f64_i64(const double* price, const Column* vol_col, size_t start, size_t n, double ref) {
+    FullAggResult acc;
+    acc.ref = ref;
+    if (n == 0) return acc;
+    if (!vol_col) return full_agg_f64_i64(price + start, nullptr, n, ref, false);
+    if (vol_col->encoding() == Encoding::Raw) {
+        return full_agg_f64_i64(price + start, vol_col->as_i64() + start, n, ref, true);
+    }
+    alignas(32) int64_t vbuf[kBlockSize];
+    size_t end = start + n, pos = start;
+    while (pos < end) {
+        uint64_t b = pos >> kBlockShift;
+        size_t off = pos & kBlockMask;
+        const BlockMeta& meta = vol_col->block_meta()[b];
+        size_t take = std::min<size_t>(meta.count - off, end - pos);
+        decode_block_i64(vol_col->encoding(), vol_col->block_payload(b), meta, vbuf, Backend::Avx2);
+        FullAggResult p = full_agg_f64_i64(price + pos, vbuf + off, take, ref, true);
+        if (acc.count == 0) acc = p;
+        else {
+            acc.sum += p.sum; acc.sum_d += p.sum_d; acc.sum_d2 += p.sum_d2;
+            acc.pv_sum += p.pv_sum; acc.vol_sum += p.vol_sum;
+            if (p.min_v < acc.min_v) acc.min_v = p.min_v;
+            if (p.max_v > acc.max_v) acc.max_v = p.max_v;
+            acc.count += p.count;
+        }
+        pos += take;
+    }
+    return acc;
+}
+
+// Zero-materialization fused sym == target + lazy volume block decode + VWAP!
+// Scans sym in 32B AVX2 chunks straight into registers (NO 12.5 MB bitmask allocation!).
+VwapResult filtered_vwap_sym_u8_col(const double* price, const uint8_t* sym_u8, const Column& vol_col,
+                                    size_t start, size_t n, uint8_t target) {
+    if (n == 0) return {};
+    const __m256i tv = _mm256_set1_epi8(static_cast<char>(target));
+    alignas(32) int64_t vbuf[kBlockSize];
+    double pv = 0.0, vs = 0.0;
+    uint64_t cnt = 0;
+
+    size_t end = start + n;
+    size_t pos = start;
+    while (pos < end) {
+        uint64_t b = pos >> kBlockShift;
+        size_t off = pos & kBlockMask;
+        size_t take = (vol_col.encoding() == Encoding::Raw)
+                    ? std::min<size_t>(kBlockSize - off, end - pos)
+                    : std::min<size_t>(vol_col.block_meta()[b].count - off, end - pos);
+
+        // Quick 32B-at-a-time AVX2 scan to collect bitmasks of matching rows inside this block
+        uint32_t masks[32];
+        size_t g_cnt = 0;
+        uint32_t any_mask = 0;
+        size_t k = 0;
+        for (; k + 32 <= take; k += 32) {
+            uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sym_u8 + pos + k)), tv)));
+            masks[g_cnt++] = m;
+            any_mask |= m;
+        }
+        uint32_t tail_m = 0;
+        for (size_t t = 0; k + t < take; ++t) {
+            if (sym_u8[pos + k + t] == target) tail_m |= (1u << t);
+        }
+        any_mask |= tail_m;
+        if (any_mask == 0) { pos += take; continue; } // skip volume decompression entirely!
+
+        const int64_t* vp = nullptr;
+        if (vol_col.encoding() == Encoding::Raw) {
+            vp = vol_col.as_i64() + pos;
+        } else {
+            decode_block_i64(vol_col.encoding(), vol_col.block_payload(b), vol_col.block_meta()[b], vbuf, Backend::Avx2);
+            vp = vbuf + off;
+        }
+        for (size_t g = 0; g < g_cnt; ++g) {
+            uint32_t m = masks[g];
+            size_t base = g * 32;
+            while (m) {
+                uint32_t tz = _tzcnt_u32(m);
+                size_t idx = base + tz;
+                double dv = static_cast<double>(vp[idx]);
+                pv += price[pos + idx] * dv;
+                vs += dv;
+                ++cnt;
+                m = _blsr_u32(m);
+            }
+        }
+        size_t tbase = g_cnt * 32;
+        while (tail_m) {
+            uint32_t tz = _tzcnt_u32(tail_m);
+            size_t idx = tbase + tz;
+            double dv = static_cast<double>(vp[idx]);
+            pv += price[pos + idx] * dv;
+            vs += dv;
+            ++cnt;
+            tail_m = _blsr_u32(tail_m);
+        }
+        pos += take;
+    }
+    return {pv, vs, cnt};
+}
+
+// Seeded rolling VWAP for parallel chunk execution: warms ring/tail on [warm_start, calc_start),
+// then emits digest/output strictly over [calc_start, calc_start + calc_n)!
+RollingDigest rolling_vwap_seeded(const double* price, const Column& vol_col,
+                                  size_t warm_start, size_t calc_start, size_t calc_n,
+                                  size_t window, double* out_opt) {
+    RollingDigest d;
+    if (calc_n == 0 || window == 0) return d;
+    if (window <= kBlockSize) {
+        alignas(32) int64_t vol_buf[kBlockSize];
+        alignas(32) double prev_v[kBlockSize + 1] = {};
+        alignas(32) double prev_pv[kBlockSize + 1] = {};
+
+        // Seed prev_v/prev_pv from [warm_start, calc_start) (at most window - 1 rows)
+        size_t warm_n = calc_start - warm_start;
+        if (warm_n > 0) {
+            alignas(32) int64_t wbuf[kBlockSize];
+            std::vector<int64_t> wv(warm_n);
+            k_decode_i64_range(vol_col, warm_start, warm_n, wv.data(), Backend::Avx2);
+            (void)wbuf;
+            double cv = 0.0, cpv = 0.0;
+            prev_v[0] = 0.0; prev_pv[0] = 0.0;
+            // Fill tail slot indices so prev_v[window - 1] is the newest warm element
+            size_t offset = (window - 1) - warm_n;
+            for (size_t i = 0; i < warm_n; ++i) {
+                double v = static_cast<double>(wv[i]);
+                cv += v;
+                cpv += price[warm_start + i] * v;
+                prev_v[offset + 1 + i] = cv;
+                prev_pv[offset + 1 + i] = cpv;
+            }
+        }
+
+        size_t produced = warm_n;
+        size_t end = calc_start + calc_n;
+        size_t pos = calc_start;
+        size_t out_pos = 0;
+        while (pos < end) {
+            uint64_t b = pos >> kBlockShift;
+            size_t off = pos & kBlockMask;
+            const int64_t* vp = nullptr;
+            size_t take = 0;
+            if (vol_col.encoding() == Encoding::Raw) {
+                take = std::min<size_t>(kBlockSize - off, end - pos);
+                vp = vol_col.as_i64() + pos;
+            } else {
+                const BlockMeta& meta = vol_col.block_meta()[b];
+                take = std::min<size_t>(meta.count - off, end - pos);
+                decode_block_i64(vol_col.encoding(), vol_col.block_payload(b), meta, vol_buf, Backend::Avx2);
+                vp = vol_buf + off;
+            }
+            rolling_vwap_from_i64_avx2(price + pos, vp, prev_v, prev_pv, window, take, produced,
+                                       out_opt ? (out_opt + out_pos) : nullptr, d);
+            produced += take;
+            pos += take;
+            out_pos += take;
+        }
+        return d;
+    }
+    return rolling_vwap_col_f64_i64(price, vol_col, calc_start, calc_n, window, out_opt);
+}
+
+// Decimal64 scaled-int64 price VWAP (e.g. price_cents FOR_BP, scale = 0.01)
+VwapResult vwap_scaled_cols(const Column& price_col, const Column& vol_col, double scale, size_t start, size_t n) {
+    if (n == 0) return {};
+    alignas(32) int64_t pbuf[kBlockSize];
+    alignas(32) int64_t vbuf[kBlockSize];
+    double pv_int = 0.0, vs = 0.0;
+    size_t end = start + n, pos = start;
+    while (pos < end) {
+        uint64_t b = pos >> kBlockShift;
+        size_t off = pos & kBlockMask;
+        size_t take = std::min<size_t>(kBlockSize - off, end - pos);
+        const int64_t* pp = nullptr;
+        const int64_t* vp = nullptr;
+        if (price_col.encoding() == Encoding::Raw) pp = price_col.as_i64() + pos;
+        else {
+            const BlockMeta& pm = price_col.block_meta()[b];
+            take = std::min<size_t>(take, pm.count - off);
+            decode_block_i64(price_col.encoding(), price_col.block_payload(b), pm, pbuf, Backend::Avx2);
+            pp = pbuf + off;
+        }
+        if (vol_col.encoding() == Encoding::Raw) vp = vol_col.as_i64() + pos;
+        else {
+            const BlockMeta& vm = vol_col.block_meta()[b];
+            take = std::min<size_t>(take, vm.count - off);
+            decode_block_i64(vol_col.encoding(), vol_col.block_payload(b), vm, vbuf, Backend::Avx2);
+            vp = vbuf + off;
+        }
+        __m256d pv0 = _mm256_setzero_pd(), vs0 = _mm256_setzero_pd();
+        size_t i = 0;
+        for (; i + 4 <= take; i += 4) {
+            __m256d p = cvti64_to_pd_fast(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp + i)));
+            __m256d v = cvti64_to_pd_fast(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + i)));
+            pv0 = _mm256_fmadd_pd(p, v, pv0);
+            vs0 = _mm256_add_pd(vs0, v);
+        }
+        pv_int += hsum_pd(pv0);
+        vs += hsum_pd(vs0);
+        for (; i < take; ++i) {
+            double v = static_cast<double>(vp[i]);
+            pv_int += static_cast<double>(pp[i]) * v;
+            vs += v;
+        }
+        pos += take;
+    }
+    return {pv_int * scale, vs, n};
+}
+
+AggResult scan_stats_scaled_col(const Column& price_col, double scale, size_t start, size_t n) {
+    IntAggResult ir = scan_stats_i64_col(price_col, start, n);
+    return {ir.sum * scale, static_cast<double>(ir.min_v) * scale, static_cast<double>(ir.max_v) * scale, ir.count};
 }
 
 } // namespace mkdb::avx2_k

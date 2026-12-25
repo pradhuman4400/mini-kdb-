@@ -36,9 +36,12 @@ enum class AggFunc : uint8_t {
     Min,
     Max,
     Avg,
+    Stddev,
     Vwap,
+    Twap,
     Ohlcv,
     RollingVwap,
+    RollingVwapTime,
     Ema,
     AjStats,
     AvgMid,
@@ -68,10 +71,12 @@ struct Predicate {
 
 struct QueryPlan {
     bool                     is_aj = false;
+    int64_t                  aj_tolerance_ns = -1; // -1 = unlimited
     std::string              table_name;
-    std::string              right_table;   // for aj(left, right)
+    std::string              right_table;   // for aj(left, right[, tol])
     std::vector<SelectItem>  items;
     std::vector<Predicate>   where;
+    std::vector<std::vector<Predicate>> where_or; // optional OR groups when > 1 disjunct
     std::string              by_col;        // e.g. "sym" for OHLCV BY sym
     size_t                   limit = 20;
     bool                     explain = false;

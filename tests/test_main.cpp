@@ -446,6 +446,128 @@ static void test_end_to_end_tables_aj_ohlcv_parted_and_dsl() {
     fs::remove_all(dir);
 }
 
+static void test_parallel_quant_features_and_dec64() {
+    std::string dir = "build/test_v2";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    {
+        mkdb::GenConfig cfg;
+        cfg.data_dir = dir;
+        cfg.trade_rows = 300000; // > 2*131072 so ALL MT parallel paths engage!
+        cfg.quote_rows = 60000;
+        cfg.num_syms = 16;
+        cfg.seed = 314159;
+        cfg.build_parted = true;
+        cfg.scaled_price = true;
+        mkdb::generate_market_data(cfg, false);
+
+        mkdb::Database db;
+        db.mount("trades", dir + "/trades");
+        db.mount("quotes", dir + "/quotes");
+        db.mount("trades_parted", dir + "/trades_parted");
+        db.mount("trades_dec", dir + "/trades_dec");
+
+        const mkdb::Table& trades = db.table("trades");
+        const mkdb::Table& quotes = db.table("quotes");
+        const mkdb::Table& tdec   = db.table("trades_dec");
+        const size_t n = trades.row_count();
+        const double* price = trades.column("price").as_double();
+        const auto& vol_col = trades.column("volume");
+        const auto& sym_col = trades.column("sym");
+
+        // 1. Fused multi-agg (count/min/max/avg/stddev/vwap) parity Scalar vs AVX2 vs MT-AVX2
+        auto fs = mkdb::k_full_agg_col(price, &vol_col, 0, n, mkdb::Backend::Scalar);
+        auto fx = mkdb::k_full_agg_col(price, &vol_col, 0, n, mkdb::Backend::Avx2);
+        auto fm = mkdb::k_full_agg_col(price, &vol_col, 0, n, mkdb::Backend::MtAvx2);
+        CHECK_NEAR(fx.mean(), fs.mean(), 1e-11, "full_agg avx2 mean");
+        CHECK_NEAR(fm.mean(), fs.mean(), 1e-11, "full_agg mt mean");
+        CHECK_NEAR(fx.stddev(0), fs.stddev(0), 1e-10, "full_agg avx2 stddev");
+        CHECK_NEAR(fm.stddev(0), fs.stddev(0), 1e-10, "full_agg mt stddev");
+        CHECK_NEAR(fm.vwap(), fs.vwap(), 1e-12, "full_agg mt vwap");
+        CHECK(fm.min_v == fs.min_v && fm.max_v == fs.max_v, "full_agg min/max");
+
+        // 2. Zero-mask fused sym=='AAPL' VWAP parity
+        auto fvs = mkdb::k_filtered_vwap_sym_u8(price, sym_col.as_u8(), vol_col, 0, n, 0, mkdb::Backend::Scalar);
+        auto fvx = mkdb::k_filtered_vwap_sym_u8(price, sym_col.as_u8(), vol_col, 0, n, 0, mkdb::Backend::Avx2);
+        auto fvm = mkdb::k_filtered_vwap_sym_u8(price, sym_col.as_u8(), vol_col, 0, n, 0, mkdb::Backend::MtAvx2);
+        CHECK(fvs.count == fvx.count && fvs.count == fvm.count && fvs.count > 0, "filtered_vwap count");
+        CHECK_NEAR(fvx.vwap(), fvs.vwap(), 1e-12, "filtered_vwap avx2");
+        CHECK_NEAR(fvm.vwap(), fvs.vwap(), 1e-12, "filtered_vwap mt");
+
+        // 3. Parallel rolling VWAP (W=100) exact parity vs scalar
+        auto rvs = mkdb::k_rolling_vwap_col(price, vol_col, 0, n, 100, nullptr, mkdb::Backend::Scalar);
+        auto rvx = mkdb::k_rolling_vwap_col(price, vol_col, 0, n, 100, nullptr, mkdb::Backend::Avx2);
+        auto rvm = mkdb::k_rolling_vwap_col(price, vol_col, 0, n, 100, nullptr, mkdb::Backend::MtAvx2);
+        CHECK(rvm.count == n, "mt rolling_vwap count");
+        CHECK_NEAR(rvm.last, rvs.last, 1e-10, "mt rolling_vwap last");
+        CHECK_NEAR(rvm.sum, rvs.sum, 1e-9, "mt rolling_vwap sum");
+        CHECK_NEAR(rvm.min_v, rvx.min_v, 1e-10, "mt rolling_vwap min");
+        CHECK_NEAR(rvm.max_v, rvx.max_v, 1e-10, "mt rolling_vwap max");
+
+        // 4. Parallel EMA: BOTH 1-pass overlap (alpha=0.05) AND exact 2-pass affine (alpha=0.0001)!
+        auto es1 = mkdb::k_ema_f64(price, n, 0.05, nullptr, mkdb::Backend::Scalar);
+        auto em1 = mkdb::k_ema_f64(price, n, 0.05, nullptr, mkdb::Backend::MtAvx2);
+        CHECK_NEAR(em1.last, es1.last, 1e-11, "mt ema 0.05 last");
+        CHECK_NEAR(em1.sum, es1.sum, 1e-9, "mt ema 0.05 sum");
+
+        auto es2 = mkdb::k_ema_f64(price, n, 0.0001, nullptr, mkdb::Backend::Scalar);
+        auto em2 = mkdb::k_ema_f64(price, n, 0.0001, nullptr, mkdb::Backend::MtAvx2);
+        CHECK_NEAR(em2.last, es2.last, 1e-10, "mt ema 0.0001 (2-pass affine) last");
+        CHECK_NEAR(em2.sum, es2.sum, 1e-8, "mt ema 0.0001 (2-pass affine) sum");
+
+        // 5. Parallel OHLCV (10s bars) exact parity vs scalar
+        auto bs = mkdb::k_ohlcv_bars(trades, 10000000000LL, false, -1, 0, n, mkdb::Backend::Scalar);
+        auto bm = mkdb::k_ohlcv_bars(trades, 10000000000LL, false, -1, 0, n, mkdb::Backend::MtAvx2);
+        CHECK(bs.size() == bm.size() && !bs.empty(), "mt ohlcv bar count");
+        for (size_t i = 0; i < bs.size(); ++i) {
+            CHECK(bs[i].bar_ts == bm[i].bar_ts && bs[i].trades == bm[i].trades, "mt ohlcv meta");
+            CHECK(bs[i].open == bm[i].open && bs[i].close == bm[i].close, "mt ohlcv open/close");
+            CHECK(bs[i].high == bm[i].high && bs[i].low == bm[i].low, "mt ohlcv high/low");
+            CHECK_NEAR(bm[i].vwap(), bs[i].vwap(), 1e-11, "mt ohlcv vwap");
+        }
+
+        // 6. Parallel AJ (unlimited AND with tolerance_ns!) exact parity vs scalar
+        auto ajs = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::Scalar, -1);
+        auto ajm = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::MtAvx2, -1);
+        CHECK(ajs.matched == ajm.matched && ajs.unmatched == ajm.unmatched, "mt aj counts");
+        CHECK_NEAR(ajm.avg_mid(), ajs.avg_mid(), 1e-12, "mt aj avg_mid");
+        CHECK_NEAR(ajm.avg_spread(), ajs.avg_spread(), 1e-12, "mt aj avg_spread");
+
+        int64_t tol_ns = 500000000LL; // 500ms tolerance
+        auto ajts = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::Scalar, tol_ns);
+        auto ajtm = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::MtAvx2, tol_ns);
+        CHECK(ajts.matched == ajtm.matched && ajts.unmatched == ajtm.unmatched, "mt aj tol counts");
+        CHECK(ajts.matched <= ajs.matched, "tolerance cannot increase matches");
+        CHECK_NEAR(ajtm.avg_spread(), ajts.avg_spread(), 1e-12, "mt aj tol avg_spread");
+
+        // 7. TWAP parity AVX2 vs MT-AVX2
+        auto twx = mkdb::k_twap(trades, 0, n, mkdb::Backend::Avx2);
+        auto twm = mkdb::k_twap(trades, 0, n, mkdb::Backend::MtAvx2);
+        CHECK_NEAR(twm.twap(), twx.twap(), 1e-12, "mt twap parity");
+
+        // 8. Decimal64 price_cents parity vs raw double!
+        auto dec_vw = mkdb::mt_k::vwap_scaled_cols(tdec.column("price"), tdec.column("volume"), tdec.column("price").scale(), 0, n);
+        CHECK_NEAR(dec_vw.vwap(), fs.vwap(), 1e-12, "dec64 vwap parity");
+        CHECK(tdec.column("price").compressed_bytes() * 2 < trades.column("price").compressed_bytes(),
+              "dec64 price should compress >2x vs raw double");
+
+        // 9. Query DSL v2: fused multi-agg, stddev, twap, rolling_vwap(5s), aj tolerance, OR predicate, dec64
+        auto q_fuse = mkdb::run_query(db, "SELECT count(), min(price), max(price), avg(price), stddev(price), vwap() FROM trades", mkdb::Backend::MtAvx2);
+        CHECK(q_fuse.plan_text.find("Fused Single-Pass Multi-Aggregate") != std::string::npos, "fused planner triggered");
+        auto q_tw = mkdb::run_query(db, "SELECT twap() FROM trades", mkdb::Backend::MtAvx2);
+        CHECK(!q_tw.rows.empty(), "twap query");
+        auto q_rt = mkdb::run_query(db, "SELECT rolling_vwap(5s) FROM trades WHERE sym = 'AAPL'", mkdb::Backend::Avx2);
+        CHECK(!q_rt.rows.empty(), "time-based rolling_vwap query");
+        auto q_ajt = mkdb::run_query(db, "SELECT count(), avg_spread() FROM aj(trades, quotes, 500ms)", mkdb::Backend::MtAvx2);
+        CHECK(q_ajt.rows_matched == ajts.matched, "DSL aj tolerance count");
+        auto q_or = mkdb::run_query(db, "SELECT count() FROM trades WHERE sym = 'AAPL' OR sym = 'MSFT'", mkdb::Backend::Avx2);
+        auto q_in = mkdb::run_query(db, "SELECT count() FROM trades WHERE sym IN ('AAPL', 'MSFT')", mkdb::Backend::Avx2);
+        CHECK(q_or.rows_matched == q_in.rows_matched && q_or.rows_matched > 0, "OR predicate matches IN list");
+        auto q_dec = mkdb::run_query(db, "SELECT vwap() FROM trades_dec", mkdb::Backend::MtAvx2);
+        CHECK(q_dec.rows[0][0] == q_fuse.rows[0][5], "DSL trades_dec vwap parity");
+    }
+    fs::remove_all(dir);
+}
+
 static int dump_parity_fixture(const std::string& out_dir) {
     fs::create_directories(out_dir);
     mkdb::GenConfig cfg;
@@ -495,13 +617,19 @@ static int dump_parity_fixture(const std::string& out_dir) {
     auto ema = mkdb::k_ema_f64(tp, nt, 0.05, nullptr, mkdb::Backend::Avx2);
     auto bars = mkdb::k_ohlcv_bars(trades, 1000000000000LL, false, -1, 0, nt, mkdb::Backend::Avx2); // 1000s bars
     auto aj = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::Avx2);
+    auto aj_tol = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, mkdb::Backend::Avx2, 10000000000LL); // 10s tolerance
+    auto fa = mkdb::k_full_agg_col(tp, &trades.column("volume"), 0, nt, mkdb::Backend::Avx2);
+    auto rvw_time = mkdb::k_rolling_vwap_time_ns(trades, 50000000000LL, 0, nt, -1, mkdb::Backend::Avx2); // 50s window
     {
         std::ofstream f(out_dir + "/cpp_expected.json");
         f.precision(17);
         f << "{\n"
           << "  \"vwap\": " << vw.vwap() << ",\n"
+          << "  \"stddev\": " << fa.stddev(0) << ",\n"
           << "  \"rolling_vwap_50_sum\": " << rvw.sum << ",\n"
           << "  \"rolling_vwap_50_last\": " << rvw.last << ",\n"
+          << "  \"rolling_vwap_50s_sum\": " << rvw_time.sum << ",\n"
+          << "  \"rolling_vwap_50s_last\": " << rvw_time.last << ",\n"
           << "  \"ema_005_sum\": " << ema.sum << ",\n"
           << "  \"ema_005_last\": " << ema.last << ",\n"
           << "  \"ohlcv_bars\": " << bars.size() << ",\n"
@@ -514,7 +642,8 @@ static int dump_parity_fixture(const std::string& out_dir) {
           << "  \"aj_unmatched\": " << aj.unmatched << ",\n"
           << "  \"aj_avg_mid\": " << aj.avg_mid() << ",\n"
           << "  \"aj_avg_spread\": " << aj.avg_spread() << ",\n"
-          << "  \"aj_avg_eff_half\": " << aj.avg_eff_half() << "\n"
+          << "  \"aj_avg_eff_half\": " << aj.avg_eff_half() << ",\n"
+          << "  \"aj_tol_matched\": " << aj_tol.matched << "\n"
           << "}\n";
     }
     return 0;
@@ -529,6 +658,7 @@ int main(int argc, char** argv) {
     run_test("scan_filter_mask_vwap_kernels", test_scan_and_filter_kernels);
     run_test("rolling_vwap_and_ema_affine_scan", test_rolling_vwap_and_ema);
     run_test("end_to_end_tables_aj_ohlcv_parted_dsl", test_end_to_end_tables_aj_ohlcv_parted_and_dsl);
+    run_test("parallel_quant_features_and_dec64", test_parallel_quant_features_and_dec64);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
 }

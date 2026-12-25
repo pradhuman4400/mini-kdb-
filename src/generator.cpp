@@ -366,6 +366,44 @@ void generate_market_data(const GenConfig& cfg, bool verbose) {
         if (verbose) std::cout << "Building parted table (`p#` by sym) at " << parted_dir << "...\n";
         build_parted_table(trades_dir, parted_dir);
     }
+    if (cfg.scaled_price) {
+        // Write Decimal64 (price_cents FOR_BP, scale=0.01) copy of trades for compression/VWAP comparison
+        std::string dec_dir = (fs::path(cfg.data_dir) / "trades_dec").string();
+        ensure_directory(dec_dir);
+        if (verbose) std::cout << "Building Decimal64 (FOR_BP cents) table at " << dec_dir << "...\n" << std::flush;
+        Table src = Table::open(trades_dir);
+        uint64_t n = src.row_count();
+        for (const char* cp : {"ts.col", "sym.col", "sym.dict", "volume.col", "side.col"}) {
+            fs::copy_file(fs::path(trades_dir) / cp, fs::path(dec_dir) / cp, fs::copy_options::overwrite_existing);
+        }
+        EncodedColumnWriter pw((fs::path(dec_dir) / "price.col").string(), DType::Int64, Encoding::ForBp, n, kColFlagScaled, 0.01);
+        const double* src_p = src.column("price").as_double();
+        const size_t chunk = 262144;
+        std::vector<int64_t> buf(chunk);
+        for (uint64_t i = 0; i < n; i += chunk) {
+            size_t m = static_cast<size_t>(std::min<uint64_t>(chunk, n - i));
+            for (size_t j = 0; j < m; ++j) buf[j] = static_cast<int64_t>(std::llround(src_p[i + j] * 100.0));
+            pw.write_rows(buf.data(), m);
+        }
+        pw.finalize();
+
+        const auto& sym_c = src.column("sym");
+        std::vector<TableColDesc> cols(5);
+        auto set_desc = [](TableColDesc& d, const char* nm, DType dt, Encoding enc, uint8_t cwidth, uint8_t fl) {
+            std::memset(&d, 0, sizeof(d));
+            std::strncpy(d.name, nm, sizeof(d.name) - 1);
+            d.dtype = static_cast<uint8_t>(dt);
+            d.encoding = static_cast<uint8_t>(enc);
+            d.code_width = cwidth;
+            d.flags = fl;
+        };
+        set_desc(cols[0], "ts",     DType::TimestampNs, src.column("ts").encoding(),     0,  kColFlagSorted);
+        set_desc(cols[1], "sym",    DType::Symbol,      Encoding::Dict, sym_c.code_width(), 0);
+        set_desc(cols[2], "price",  DType::Int64,       Encoding::ForBp,                 0,  kColFlagScaled);
+        set_desc(cols[3], "volume", DType::Int64,       src.column("volume").encoding(), 0,  0);
+        set_desc(cols[4], "side",   DType::Uint8,       Encoding::Raw,                   0,  0);
+        Table::write_manifest(dec_dir, n, 0, cols);
+    }
 }
 
 } // namespace mkdb

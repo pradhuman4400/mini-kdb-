@@ -110,6 +110,8 @@ public:
     uint8_t code_width() const noexcept { return header_->code_width; }
     uint32_t flags() const noexcept { return header_->flags; }
     bool is_sorted() const noexcept { return (header_->flags & kColFlagSorted) != 0; }
+    bool is_scaled() const noexcept { return (header_->flags & kColFlagScaled) != 0; }
+    double scale() const noexcept { return header_->scale; }
     bool is_parted() const noexcept { return parted_.loaded(); }
     uint64_t file_size() const noexcept { return file_.size(); }
     uint64_t uncompressed_bytes() const noexcept { return header_->uncompressed_bytes; }
@@ -210,7 +212,7 @@ private:
 class EncodedColumnWriter {
 public:
     EncodedColumnWriter(const std::string& path, DType dtype, Encoding enc,
-                        uint64_t row_count, uint32_t flags = 0);
+                        uint64_t row_count, uint32_t flags = 0, double scale = 1.0);
     ~EncodedColumnWriter();
 
     void write_rows(const int64_t* data, uint64_t count);
@@ -225,6 +227,7 @@ private:
     uint64_t    row_count_ = 0;
     uint64_t    written_   = 0;
     uint32_t    flags_     = 0;
+    double      scale_     = 1.0;
     uint64_t    data_offset_ = 0;
     FILE*       fp_ = nullptr;
     std::vector<int64_t>      block_buf_;

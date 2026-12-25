@@ -6,7 +6,7 @@ AUTOVEC  := $(COMMON) -march=native
 AVX2     := $(COMMON) -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mtune=native
 LDFLAGS  := -O3 -pthread
 
-LIB_OBJS := build/platform.o build/cpu_features.o build/codec_scalar.o build/codec_avx2.o \
+LIB_OBJS := build/platform.o build/thread_pool.o build/cpu_features.o build/codec_scalar.o build/codec_avx2.o \
             build/column.o build/table.o build/kernels_scalar.o build/kernels_autovec.o \
             build/kernels_avx2.o build/kernels_avx512.o build/kernels_mt.o \
             build/generator.o build/query_parser.o build/query_exec.o

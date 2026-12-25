@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 #include <string>
 #include <stdexcept>
 #include <string_view>
@@ -155,6 +156,29 @@ struct AggResult {
     double   max_v = 0.0;
     uint64_t count = 0;
     double mean() const { return count ? (sum / static_cast<double>(count)) : 0.0; }
+};
+
+struct FullAggResult {
+    double   ref     = 0.0; // shift origin for numerically stable variance
+    double   sum_d   = 0.0; // sum(price - ref)
+    double   sum_d2  = 0.0; // sum((price - ref)^2)
+    double   sum     = 0.0; // sum(price)
+    double   min_v   = 0.0;
+    double   max_v   = 0.0;
+    double   pv_sum  = 0.0;
+    double   vol_sum = 0.0;
+    uint64_t count   = 0;
+
+    double mean() const { return count ? (ref + sum_d / static_cast<double>(count)) : 0.0; }
+    double variance(int ddof = 0) const {
+        if (count <= static_cast<uint64_t>(ddof)) return 0.0;
+        double m_d = sum_d / static_cast<double>(count);
+        double ss = sum_d2 - m_d * sum_d;
+        if (ss < 0.0) ss = 0.0;
+        return ss / static_cast<double>(count - static_cast<uint64_t>(ddof));
+    }
+    double stddev(int ddof = 0) const { return std::sqrt(variance(ddof)); }
+    double vwap() const { return vol_sum > 0.0 ? (pv_sum / vol_sum) : 0.0; }
 };
 
 struct IntAggResult {

@@ -1,40 +1,26 @@
 # mkdb — Mini-kdb+ Columnar Time-Series Engine with AVX2 SIMD Vectorization
 
-A bare-metal, zero-dependency C++17 columnar tick database modeled after kdb+ and ClickHouse. It uses zero-copy memory-mapped files (`MapViewOfFile` on Windows, `mmap` on POSIX), SIMD-BP256 delta/FOR bit-packing, dictionary-encoded symbols, zone-map pruning, parted (`` `p# ``) symbol slicing, and hand-crafted AVX2 + FMA + BMI2 intrinsics (with a compile-guarded AVX-512F target).
+A bare-metal, zero-dependency C++17 columnar tick database modeled after kdb+ and ClickHouse. It uses zero-copy memory-mapped files (`MapViewOfFile` on Windows, `mmap` on POSIX), SIMD-BP256 delta/FOR bit-packing, dictionary-encoded symbols, Decimal64 scaled-price storage, zone-map pruning, parted (`` `p# ``) symbol slicing, a persistent worker thread pool, and hand-crafted AVX2 + FMA + BMI2 intrinsics (with a compile-guarded AVX-512F target).
 
 ## Highlights
 
-- **Zero-Copy Memory-Mapped Columnar Store**: Each column is stored as a page-aligned (`4096B`), cache-line-aligned (`64B`) file with a `128B` header, optional `32B` `BlockMeta` table, and compact `16B` per-block `ZoneMapEntry` array (`1024` rows/block).
-- **SIMD-BP256 Delta & FOR Compression**:
-  - `DELTA_FOR_BP`: Block-wise sequential delta + Frame-of-Reference + 4-lane striped BP256 bit-packing (exact bit width `0..64`, decoded via branchless AVX2 shifts + 6-instruction horizontal `int64` prefix sum).
-  - `FOR_BP`: Block-wise Frame-of-Reference + BP256 bit-packing (ideal for trade volumes/sizes).
-  - `DOD_FOR_BP`: Delta-of-Delta + FOR + BP256 (for near-regular timestamps).
-  - `DICT`: Dictionary-encoded ticker symbols (`uint8` for ≤256 symbols, `uint16` for ≤65,536, `uint32` otherwise).
-  - Optional kdb+-style **parted attribute (`` `p# ``)** builder sorting by `(sym, ts)` with O(1) per-symbol range lookup.
-- **Honest Multi-Backend Vectorization** (dispatched via runtime CPUID detection):
-  - `scalar`: Strict scalar C++ baseline compiled with `-O3 -fno-tree-vectorize -fno-tree-slp-vectorize` (verified **0** `ymm`/`vfmadd`/`vpcmpeqb` instructions via `objdump`).
-  - `autovec`: Plain C++ loops compiled with `-O3 -march=native` (**67** vector instructions).
-  - `avx2`: Hand-crafted AVX2 + FMA + BMI2 intrinsics (**1,012** vector instructions), including 32-symbol/cycle `vpcmpeqb`, 4x unrolled FMA VWAP, branchless `movemask` + `_tzcnt_u64`/`_blsr_u64` bitmask compaction, L1-resident block-prefix rolling VWAP with 4-wide `_mm256_div_pd`, and single-series **4-wide affine prefix-scan EMA**.
+- **Zero-Copy Memory-Mapped Columnar Store**: Page-aligned (`4096B`), cache-line-aligned (`64B`) column files (`128B` header, `32B` `BlockMeta`, `16B` per-block `ZoneMapEntry` for `1024`-row blocks).
+- **SIMD-BP256 Delta, FOR, Dictionary & Decimal64 Compression**:
+  - `DELTA_FOR_BP`: Block-wise sequential delta + Frame-of-Reference + 4-lane striped BP256 bit-packing (`0..64` exact bits, decoded via branchless AVX2 shifts + 6-instruction horizontal `int64` prefix sum).
+  - `FOR_BP`: Block-wise Frame-of-Reference + BP256 bit-packing (trade volumes, sizes, and Decimal64 `price_cents`).
+  - `DOD_FOR_BP`: Delta-of-Delta + FOR + BP256.
+  - `DICT`: Dictionary-encoded ticker symbols (`uint8` ≤256, `uint16` ≤65,536, `uint32` otherwise).
+  - **Decimal64 (`trades_dec`)**: Scaled `int64` cents (`scale=0.01`, `FOR_BP`) shrinking `price.col` from **800 MB → 217 MB (3.68×)** and the whole 100M-row table from **3,300 MB → 867 MB (3.81×)**.
+  - **Parted attribute (`` `p# ``, `trades_parted`)**: Sorted by `(sym, ts)` with O(1) per-symbol slice lookup (`AAPL` VWAP runs in **2.69 ms** over 100M logical rows!).
+- **Multi-Backend SIMD & Persistent Thread Pool**:
+  - `scalar`: Strict scalar C++ (`-O3 -fno-tree-vectorize -fno-tree-slp-vectorize`, **0** `ymm`/`vfmadd`/`vpcmpeqb` instructions verified via `objdump`).
+  - `autovec`: Idiomatic C++ compiled with `-O3 -march=native`.
+  - `avx2`: Hand-crafted AVX2 + FMA + BMI2 intrinsics — 32-symbol/cycle `vpcmpeqb`, branchless 64-bit SIMD lane-accumulator predicate counting (beating GCC auto-vec), 4× unrolled FMA VWAP, zero-mask fused `sym=='X'` + lazy block decode, L1-resident block-prefix rolling VWAP with 4-wide `_mm256_div_pd`, 4-wide affine prefix-scan EMA, and batched `aj` analytics.
   - `avx512`: Compile-guarded `#if defined(__AVX512F__) && defined(__AVX512DQ__)` target for Xeon/Zen4 hosts (falls back cleanly to AVX2 on Alder Lake).
-  - `mt_avx2`: Multi-threaded AVX2 across hardware threads.
-- **Domain-Specific Time-Series Query Evaluator (CLI & REPL)**: Supports SQL-like and q-style shorthand for filtered aggregations, fused `VWAP`, `rolling_vwap(W)`, `ema(alpha)`, division-free `ohlcv(bar)` (tape-wide or `BY sym`), and linear O(N+M) dense-array `asof join` (`aj(trades, quotes)`) with independent dictionary remapping.
-
-## Project Layout
-
-```text
-├── build.ps1 / Makefile          # Native GCC 14 build scripts (separate scalar/autovec/avx2 flags)
-├── include/mkdb/                 # Public C++17 headers (types, platform, cpu_features, codec, column, table, kernels, query, generator)
-├── src/                          # Modular engine implementation (strictly separated scalar, autovec, avx2, avx512, mt TUs)
-├── tests/
-│   ├── test_main.cpp             # C++ unit & property tests (all bit widths 0..64, tails, kernels, DSL, aj, ohlcv, parted)
-│   └── test_pandas_parity.py     # Differential parity suite against real Pandas/NumPy
-├── bench/
-│   ├── run_benchmarks.py         # Runs mkdb_bench + NumPy + Pandas, outputs JSON, REPORT.md, PNG
-│   ├── full_results.json         # Raw measured timings and metadata
-│   ├── REPORT.md                 # Auto-generated markdown tables
-│   └── benchmark_chart.png       # Multi-panel comparison chart
-└── data/                         # Generated 100M trades + 20M quotes columnar tables (~1.92 GB compressed)
-```
+  - `mt_avx2`: **Persistent `ThreadPool`** (zero per-query `std::thread` spawn overhead) parallelizing **scans, filters, fused multi-agg (`stddev` + `vwap`), `rolling_vwap`, `ema` (1-pass overlap for large `alpha` + exact 2-pass affine scan for tiny `alpha`), bar-aligned `ohlcv`, `twap`, and time-partitioned `asof_join` with exact backward symbol warm-up**.
+- **Domain-Specific Time-Series Query Evaluator (CLI & REPL)**:
+  - **Fused single-pass multi-aggregate planner**: `SELECT count(), min(price), max(price), avg(price), stddev(price), vwap() FROM trades` executes in **1** MT-AVX2 pass (`41.3 ms`).
+  - Supports SQL-like and q-style shorthand: `vwap()`, `twap()`, `stddev()`, `rolling_vwap(100)`, **time-based** `rolling_vwap(5s)`, `ema(0.05)`, `ohlcv(1m) BY sym`, `aj(trades, quotes[, tolerance])` (e.g. `aj(trades, quotes, 500ms)`), `IN (...)`, `BETWEEN`, `AND` / `OR` predicates, `\explain`, `\mode`, `\schema`.
 
 ## Build, Test & Run
 
@@ -42,21 +28,25 @@ A bare-metal, zero-dependency C++17 columnar tick database modeled after kdb+ an
 # 1. Build mkdb.exe, mkdb_bench.exe, mkdb_tests.exe
 powershell -ExecutionPolicy Bypass -File build.ps1
 
-# 2. Run C++ unit tests + Pandas/NumPy parity suite
+# 2. Run C++ unit tests (5 suites) + Pandas/NumPy differential parity suite
 .\bin\mkdb_tests.exe
 python tests\test_pandas_parity.py
 
-# 3. Generate 100M trades + 20M quotes (streams in ~9.4s, <30 MB RAM)
-.\bin\mkdb.exe --generate --data data --rows 100000000 --quotes 20000000 --syms 100
+# 3. Generate 100M trades + 20M quotes (+ optional --parted and --scaled-price)
+.\bin\mkdb.exe --generate --data data --rows 100000000 --quotes 20000000 --syms 100 --parted --scaled-price
+
+# Or add trades_parted + trades_dec to an existing data/trades directory:
+.\bin\mkdb.exe --build-extras --data data --parted --scaled-price
 
 # 4. Run queries or launch interactive REPL
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT count(), min(price), max(price), avg(price), vwap() FROM trades"
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT ohlcv(1m) FROM trades WHERE sym = 'AAPL' LIMIT 10"
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT ohlcv(5s) BY sym FROM trades LIMIT 10"
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT rolling_vwap(100) FROM trades WHERE sym = 'AAPL'"
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT ema(0.05) FROM trades WHERE sym = 'AAPL'"
-.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT count(), avg_spread(), avg_eff_half() FROM aj(trades, quotes)"
-.\bin\mkdb.exe --data data --backend avx2   # interactive REPL (\schema, \mode, \explain, \cpu, \quit)
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT count(), min(price), max(price), avg(price), stddev(price), vwap() FROM trades"
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT vwap() FROM trades_parted WHERE sym = 'AAPL'"
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT vwap() FROM trades_dec"
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT twap() FROM trades"
+.\bin\mkdb.exe --data data --backend avx2 --exec "SELECT rolling_vwap(5s) FROM trades WHERE sym = 'AAPL'"
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT ohlcv(1m) FROM trades WHERE sym = 'AAPL' LIMIT 10"
+.\bin\mkdb.exe --data data --backend mt --exec "SELECT count(), avg_spread() FROM aj(trades, quotes, 5ms)"
+.\bin\mkdb.exe --data data --backend mt   # interactive REPL (\schema, \mode, \explain, \cpu, \quit)
 
 # 5. Reproduce full 100M-row benchmarks + chart
 python bench\run_benchmarks.py --iters 5 --py-iters 3
@@ -64,56 +54,49 @@ python bench\run_benchmarks.py --iters 5 --py-iters 3
 
 ## Storage & Compression (100M Trades + 20M Quotes)
 
-- **CPU**: 13th Gen Intel(R) Core(TM) i5-13420H (12 threads, Alder Lake: AVX2, FMA, BMI1, BMI2; no AVX-512)
-- **Peak DRAM read ceiling** (128 MB buffer sum): `20.65 GB/s` (1T AVX2), `31.41 GB/s` (MT AVX2 12T)
+| Table | Rows | Raw MB | Disk MB | Ratio | Layout / Notable Columns |
+|---|---:|---:|---:|---:|---|
+| `trades` | 100M | 3,300.00 | **1,451.56** | **2.27×** | `ts` `DELTA_FOR_BP` 3.30× (19.0b), `sym` `DICT` 7.88× (1B), `price` `RAW double`, `volume` `FOR_BP` 3.91× (16b) |
+| `trades_dec` | 100M | 3,300.00 | **867.19** | **3.81×** | Same as `trades`, plus Decimal64 `price_cents FOR_BP` **3.68×** (800 MB → 217.19 MB) |
+| `trades_parted` | 100M | 3,300.00 | **1,556.59** | **2.12×** | Sorted by `(sym, ts)` with `` `p# `` per-symbol range index |
+| `quotes` | 20M | 960.00 | **463.75** | **2.07×** | `ts` 2.86×, `sym` 7.88×, `bid`/`ask` `RAW double`, `bid_sz`/`ask_sz` 4.79× |
 
-| Table | Column | Type | Encoding | Raw MB | Disk MB | Ratio | Notes |
-|---|---|---|---|---:|---:|---:|---|
-| `trades` (100M) | `ts` | `timestamp_ns` | `DELTA_FOR_BP` | 800.00 | 242.19 | **3.30×** | 19.0 bits/row (near Shannon limit for 234 µs avg dt) |
-| `trades` (100M) | `sym` | `symbol` | `DICT` | 800.00 | 101.56 | **7.88×** | 100 tickers, 1B codes |
-| `trades` (100M) | `price` | `double` | `RAW` | 800.00 | 801.56 | 1.00× | Native IEEE-754 SIMD scans |
-| `trades` (100M) | `volume` | `int64` | `FOR_BP` | 800.00 | 204.69 | **3.91×** | 16.0 bits/row |
-| `trades` (100M) | `side` | `uint8` | `RAW` | 100.00 | 101.56 | 0.98× | 1B/row + zone map |
-| **`trades` total** | — | — | — | **3,300.00** | **1,451.56** | **2.27×** | Page-aligned mmap |
-| **`quotes` total** (20M) | — | — | — | **960.00** | **463.75** | **2.07×** | `ts` 2.86×, `sym` 7.88×, sizes 4.79× |
-
-### BP256 Codec Decode Throughput (4M Rows, L1-Resident Block Decode)
-
-| Column | Encoding | Bits/row | Ratio | Scalar GB/s | AVX2 GB/s | Speedup |
-|---|---|---:|---:|---:|---:|---:|
-| `timestamps_ns` | `FOR_BP` | 28.37 | 2.26× | 10.68 | **24.34** | 2.28× |
-| `timestamps_ns` | `DELTA_FOR_BP` | 19.38 | 3.30× | 10.25 | **19.56** | 1.91× |
-| `timestamps_ns` | `DOD_FOR_BP` | 20.63 | 3.10× | 10.11 | **14.90** | 1.47× |
-| `volumes_i64` | `FOR_BP` | 16.38 | 3.91× | 11.00 | **21.94** | 1.99× |
-| `volumes_i64` | `DELTA_FOR_BP` | 17.38 | 3.68× | 10.33 | **20.69** | 2.00× |
-| `price_cents_i64` | `DELTA_FOR_BP` | 18.38 | 3.48× | 10.96 | **18.95** | 1.73× |
-| `price_cents_i64` | `FOR_BP` | 17.38 | 3.68× | 10.90 | **36.48** | **3.35×** |
-
-## 100M-Row Benchmark Results
+## 100M-Row Benchmark Results (v2)
 
 ![Benchmark Chart](bench/benchmark_chart.png)
 
-| Query | Pandas (ms) | NumPy (ms) | Scalar C++ (ms) | AutoVec C++ (ms) | AVX2 1T (ms) | MT-AVX2 (ms) | Best Speedup vs Scalar / Pandas | Best Logical (Physical) BW |
-|---|---:|---:|---:|---:|---:|---:|---|---|
-| `q1_price_stats` (sum/min/max) | 812.11 | 298.39 | 101.81 | 102.87 | **49.78** | **25.01** | **4.07× / 32.5×** | 31.99 (31.99) GB/s |
-| `q2_filter_price_gt` | 156.63 | 95.45 | 72.28 | 47.01 | **71.00** | **22.83** | **3.17× / 6.9×** | 35.05 (35.05) GB/s |
-| `q3_filter_sym_dict` (`uint8`) | 117.86 | 43.03 | 60.39 | 22.16 | **8.57** | **3.32** | **18.2× / 35.5×** | 240.78 (30.10) GB/s |
-| `q4_ts_delta_scan` (`DELTA_FOR_BP`) | — | — | 266.44 | — | **108.61** | **13.97** | **19.1× / —** | 57.25 (17.33) GB/s |
-| `q5_ts_between_zm` (zone-map skip) | — | — | 0.08 | — | **0.08** | 0.76 | 12,469 q/s | 9,975 (3,020) GB/s* |
-| `q6_global_vwap` | 669.98† | 433.75† | 249.94 | 173.45 | **131.18** | **28.05** | **8.91× / 23.9×** | 57.05 (35.82) GB/s |
-| `q7_filtered_vwap_sym` (`AAPL`) | — | — | 494.91 | — | **144.49** | — | **3.43× / —** | 16.61 (7.65) GB/s |
-| `q8_rolling_vwap_100` | 6,875.16‡ | 2,986.66‡ | 484.32 | — | **398.29** | — | **1.22× / 17.3×** | 4.02 (2.52) GB/s |
-| `q9_ema_005` (affine prefix-scan) | 1,469.63‡ | — | 272.93 | 384.83 | **168.99** | — | **1.62× / 8.7×** | 4.73 (4.73) GB/s |
-| `q10_ohlcv_1s` (23,400 bars) | 4,103.92‡ | — | 479.30 | — | **214.69** | — | **2.23× / 19.1×** | 11.18 (5.81) GB/s |
-| `q11_asof_join` (100M × 20M) | 12,410.69‡ | — | 1,550.82 | — | **1,117.81** | — | **1.39× / 11.1×** | 2.72 (1.38) GB/s |
+> **CPU / Clock note**: Measured on **13th Gen Intel Core i5-13420H** (12 logical threads, Alder Lake: AVX2/FMA/BMI1/BMI2; no AVX-512). During the v2 run the laptop stayed near its ~1.45 GHz power-save clock (`1T DRAM ceiling = 9.86 GB/s`, `MT = 24.81 GB/s`, vs `20.65 / 31.41 GB/s` during v1 boost). All backends below were measured back-to-back at the same clock so all comparisons are apples-to-apples.
 
-Notes:
-- `*` `q5_ts_between_zm` skips interior/exterior 1,024-row blocks via `ZoneMapEntry` without decompressing payload bytes, so effective logical throughput reflects pruned data.
-- `†` Measured on 100M rows in 10M-row RAM-safe chunks for NumPy/Pandas (raw `price` memmap + reused volume chunk).
-- `‡` Host had ~2.9 GB free RAM at Python run time; Pandas/NumPy `rolling`, `ewm`, `groupby` were measured on 5M rows and linearly scaled to 100M; `merge_asof` was measured on 2M × 400k and scaled to 100M × 20M. Full raw details live in `bench/full_results.json` and `bench/REPORT.md`.
+| Query (100M Trades) | Pandas (ms) | NumPy (ms) | Scalar C++ (ms) | AutoVec C++ (ms) | AVX2 1T (ms) | MT-AVX2 (ms) | Best vs Scalar / Pandas | Best Logical (Physical) BW |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `q1_price_stats` | 771.58 | 213.53 | 300.83 | 312.51 | 96.37 | **32.90** | **9.14× / 23.5×** | 24.32 (24.32) GB/s |
+| `q2_filter_price_gt` | 211.03 | 112.31 | 180.38 | 91.97 | **88.08** | **33.14** | **5.44× / 6.4×** | 24.14 (24.14) GB/s |
+| `q3_filter_sym_dict` (`uint8`) | 152.19 | 61.85 | 116.25 | 48.87 | 11.98 | **4.48** | **25.9× / 34.0×** | 178.51 (22.31) GB/s |
+| `q4_ts_delta_scan` (`DELTA_FOR_BP`) | — | — | 144.17 | — | 55.04 | **14.18** | **10.2× / —** | 56.43 (17.08) GB/s |
+| `q5_ts_between_zm` (zone-map) | — | — | 0.08 | — | **0.07** | 0.18 | **13,624 q/s** | 10,899 (3,300) GB/s* |
+| `q6_global_vwap` | 658.36† | 527.19† | 140.28 | 173.13 | 136.62 | **31.34** | **4.48× / 21.0×** | 51.05 (32.05) GB/s |
+| `q7_filtered_vwap_sym` (`AAPL`, time-sort) | — | — | 215.63 | — | 162.86 | **51.53** | **4.18× / —** | 46.58 (21.44) GB/s |
+| `q14_parted_aapl_vwap` (`AAPL`, `` `p# ``) | — | — | — | — | — | **2.69** | **80.2× vs q7 scalar** | 893.39 (26.93) GB/s* |
+| `q15_dec64_vwap` (`trades_dec`, 3.81×) | — | — | — | — | 168.10 | **52.42** | **19.1 q/s** | 30.52 (8.05) GB/s |
+| `q8_rolling_vwap_100` | 7,855.56‡ | 3,529.43‡ | 529.96 | — | 337.13 | **73.17** | **7.24× / 107.4×** | 21.87 (13.73) GB/s |
+| `q9_ema_005` (affine parallel) | 1,724.81‡ | — | 366.47 | 415.17 | 128.52 | **30.85** | **11.9× / 55.9×** | 25.93 (25.93) GB/s |
+| `q10_ohlcv_1s` (23,400 bars) | 4,547.03‡ | — | 582.80 | — | 220.99 | **51.12** | **11.4× / 88.9×** | 46.94 (24.39) GB/s |
+| `q11_asof_join` (100M × 20M) | 13,207.44‡ | — | 1,613.41 | — | 1,192.21 | **223.84** | **7.21× / 59.0×** | 13.58 (6.88) GB/s |
+| `q12_fused_multi_agg` (6 agg + `stddev`) | — | — | 388.48 | — | 170.16 | **41.31** | **9.40× / —** | 38.73 (24.32) GB/s |
+| `q13_twap` | — | — | — | — | 346.42 | **79.72** | **12.5 q/s** | 20.07 (13.07) GB/s |
+
+Notes: `*` logical throughput reflects pruned blocks (`q5` zone-map skip, `q14` `` `p# `` range slice); `†` 100M rows in 10M-row chunks; `‡` measured on 5M rows (`2M × 400k` for `merge_asof`) and linearly scaled to 100M.
+
+### Key v1 → v2 Improvements
+
+- **`q2_filter_price_gt` 1T AVX2**: Fixed `movemask`+`popcnt` stall with branchless 64-bit SIMD lane accumulators → now beats GCC AutoVec (`88.08 ms` vs `91.97 ms`).
+- **`q5_ts_between_zm` MT-AVX2**: Persistent `ThreadPool` cut thread-spawn latency **4.2×** (`0.76 ms` → `0.18 ms`).
+- **`q7` → `q14` (`` `p# `` parted)**: Zero-mask fused scan (`51.53 ms`) and `` `p# `` partition slicing (**`2.69 ms`** — **19.2×** faster than time-sorted MT).
+- **Parallelized `q8` / `q9` / `q10` / `q11`**: Rolling VWAP `398 → 73 ms` (**5.4×**), EMA `169 → 31 ms` (**5.5×**), OHLCV `215 → 51 ms` (**4.2×**), Asof Join `1,118 → 224 ms` (**5.0×**).
+- **Fused multi-aggregate planner**: CLI `count + min + max + avg + stddev + vwap` dropped from 4 passes (`559 ms` v1) to 1 pass (`41.3 ms` warm MT-AVX2).
 
 ## Correctness Verification
 
-- `bin/mkdb_tests.exe`: **4/4 passed** — roundtrip bit-exactness across all bit widths `0..64` and partial tails (`FOR_BP`, `DELTA_FOR_BP`, `DOD_FOR_BP`), `Scalar`/`AutoVec`/`AVX2`/`MT-AVX2` parity, rolling VWAP vs naive O(N·W) reference (`< 1e-10`), affine-scan EMA vs scalar (`< 1e-11`), OHLCV & `aj` (including reversed independent symbol dictionaries), DSL execution, and parted (`` `p# ``) table parity.
-- `tests/test_pandas_parity.py`: **PASS** — differential match against `pandas.merge_asof(..., by='sym', on='ts', direction='backward')`, `Series.ewm(alpha=0.05, adjust=False).mean()`, `rolling(50)`, and `groupby` OHLCV.
-- `objdump` verification: `kernels_scalar.o` = **0** `ymm`/`vfmadd`/`vpcmpeqb` instructions; `kernels_autovec.o` = **67**; `kernels_avx2.o` = **1,012**.
+- `bin/mkdb_tests.exe`: **5/5 passed** — BP256 roundtrips (`bw = 0..64` + tails), scalar/autovec/AVX2/MT parity, rolling VWAP vs naive O(N·W), parallel EMA (both 1-pass overlap `alpha=0.05` and exact 2-pass affine `alpha=0.0001`), parallel OHLCV, parallel `aj` (with and without `tolerance_ns`, identity and reversed symbol dicts), `stddev`, `twap`, time-based `rolling_vwap(5s)`, `OR` predicates, fused multi-agg planner, parted (`` `p# ``) parity, and Decimal64 parity.
+- `tests/test_pandas_parity.py`: **PASS** against real `pandas.merge_asof` (unlimited & `tolerance=10s`), `Series.std(ddof=0)`, `Series.ewm`, `rolling(50)`, **time-based `rolling("50s", closed="both")`**, and `groupby` OHLCV.
+- Raw benchmark data & tables live in [bench/full_results.json](bench/full_results.json) and [bench/REPORT.md](bench/REPORT.md).

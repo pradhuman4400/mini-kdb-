@@ -481,4 +481,68 @@ void batch_aj_accum(const double* price, const double* bid, const double* ask,
     }
 }
 
+FullAggResult full_agg_f64_i64(const double* price, const int64_t* vol, size_t n, double ref, bool with_vol) {
+    FullAggResult r;
+    r.ref = ref;
+    if (n == 0) return r;
+    double mn = price[0], mx = price[0], sum = 0.0, sd = 0.0, sd2 = 0.0, pv = 0.0, vs = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double p = price[i];
+        sum += p;
+        double d = p - ref;
+        sd += d;
+        sd2 += d * d;
+        if (p < mn) mn = p;
+        if (p > mx) mx = p;
+        if (with_vol && vol) {
+            double v = static_cast<double>(vol[i]);
+            pv += p * v;
+            vs += v;
+        }
+    }
+    r.sum_d = sd; r.sum_d2 = sd2; r.sum = sum;
+    r.min_v = mn; r.max_v = mx; r.pv_sum = pv; r.vol_sum = vs;
+    r.count = n;
+    return r;
+}
+
+VwapResult filtered_vwap_sym_u8_col(const double* price, const uint8_t* sym_u8, const Column& vol_col,
+                                    size_t start, size_t n, uint8_t target) {
+    if (n == 0) return {};
+    alignas(32) int64_t vbuf[kBlockSize];
+    double pv = 0.0, vs = 0.0;
+    uint64_t cnt = 0;
+    size_t end = start + n;
+    size_t pos = start;
+    while (pos < end) {
+        uint64_t b = pos >> kBlockShift;
+        size_t off = pos & kBlockMask;
+        size_t take = (vol_col.encoding() == Encoding::Raw)
+                    ? std::min<size_t>(kBlockSize - off, end - pos)
+                    : std::min<size_t>(vol_col.block_meta()[b].count - off, end - pos);
+        bool any = false;
+        for (size_t k = 0; k < take; ++k) {
+            if (sym_u8[pos + k] == target) { any = true; break; }
+        }
+        if (!any) { pos += take; continue; }
+        const int64_t* vp = nullptr;
+        if (vol_col.encoding() == Encoding::Raw) {
+            vp = vol_col.as_i64() + pos;
+        } else {
+            decode_block_i64(vol_col.encoding(), vol_col.block_payload(b), vol_col.block_meta()[b], vbuf, Backend::Scalar);
+            vp = vbuf + off;
+        }
+        for (size_t k = 0; k < take; ++k) {
+            if (sym_u8[pos + k] == target) {
+                double dv = static_cast<double>(vp[k]);
+                pv += price[pos + k] * dv;
+                vs += dv;
+                ++cnt;
+            }
+        }
+        pos += take;
+    }
+    return {pv, vs, cnt};
+}
+
 } // namespace mkdb::scalar_k

@@ -38,6 +38,7 @@ $t0 = Get-Date
 
 $objs = @()
 $objs += Compile-Obj "src/platform.cpp"        "platform.o"        $Common
+$objs += Compile-Obj "src/thread_pool.cpp"     "thread_pool.o"     $Common
 $objs += Compile-Obj "src/cpu_features.cpp"    "cpu_features.o"    $Common
 $objs += Compile-Obj "src/codec_scalar.cpp"    "codec_scalar.o"    $ScalarFlags
 $objs += Compile-Obj "src/codec_avx2.cpp"      "codec_avx2.o"      $Avx2Flags

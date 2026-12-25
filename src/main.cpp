@@ -3,8 +3,11 @@
 #include "mkdb/query.hpp"
 #include "mkdb/platform.hpp"
 #include <filesystem>
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -28,7 +31,7 @@ static void print_usage() {
 }
 
 static void mount_all(mkdb::Database& db, const std::string& data_dir) {
-    for (const char* name : {"trades", "quotes", "trades_parted"}) {
+    for (const char* name : {"trades", "quotes", "trades_parted", "trades_dec"}) {
         std::string p = (fs::path(data_dir) / name).string();
         if (mkdb::file_exists((fs::path(p) / "table.meta").string())) {
             db.mount(name, p);
@@ -42,6 +45,8 @@ int main(int argc, char** argv) {
     bool do_gen = false;
     bool do_info = false;
     bool build_parted = false;
+    bool scaled_price = false;
+    bool build_extras = false;
     uint64_t rows = 100000000ULL;
     uint64_t quotes = 20000000ULL;
     uint32_t syms = 100;
@@ -53,6 +58,8 @@ int main(int argc, char** argv) {
         else if (a == "--generate") do_gen = true;
         else if (a == "--info") do_info = true;
         else if (a == "--parted") build_parted = true;
+        else if (a == "--scaled-price") scaled_price = true;
+        else if (a == "--build-extras") build_extras = true;
         else if (a == "--data" && i + 1 < argc) data_dir = argv[++i];
         else if (a == "--rows" && i + 1 < argc) rows = std::stoull(argv[++i]);
         else if (a == "--quotes" && i + 1 < argc) quotes = std::stoull(argv[++i]);
@@ -64,6 +71,55 @@ int main(int argc, char** argv) {
 
     const auto& cpu = mkdb::detect_cpu_features();
     try {
+        if (build_extras) {
+            std::string trades_dir = (fs::path(data_dir) / "trades").string();
+            if (build_parted) {
+                std::string parted_dir = (fs::path(data_dir) / "trades_parted").string();
+                std::cout << "Building parted table (`p#` by sym) at " << parted_dir << "...\n" << std::flush;
+                mkdb::build_parted_table(trades_dir, parted_dir);
+            }
+            if (scaled_price) {
+                std::string dec_dir = (fs::path(data_dir) / "trades_dec").string();
+                mkdb::ensure_directory(dec_dir);
+                std::cout << "Building Decimal64 (FOR_BP cents) table at " << dec_dir << "...\n" << std::flush;
+                mkdb::Table src = mkdb::Table::open(trades_dir);
+                uint64_t n = src.row_count();
+                for (const char* cp : {"ts.col", "sym.col", "sym.dict", "volume.col", "side.col"}) {
+                    fs::copy_file(fs::path(trades_dir) / cp, fs::path(dec_dir) / cp, fs::copy_options::overwrite_existing);
+                }
+                mkdb::EncodedColumnWriter pw((fs::path(dec_dir) / "price.col").string(),
+                                             mkdb::DType::Int64, mkdb::Encoding::ForBp, n, mkdb::kColFlagScaled, 0.01);
+                const double* src_p = src.column("price").as_double();
+                const size_t chunk = 262144;
+                std::vector<int64_t> buf(chunk);
+                for (uint64_t i = 0; i < n; i += chunk) {
+                    size_t m = static_cast<size_t>(std::min<uint64_t>(chunk, n - i));
+                    for (size_t j = 0; j < m; ++j) buf[j] = static_cast<int64_t>(std::llround(src_p[i + j] * 100.0));
+                    pw.write_rows(buf.data(), m);
+                }
+                pw.finalize();
+                std::vector<mkdb::TableColDesc> cols(5);
+                auto set_d = [](mkdb::TableColDesc& d, const char* nm, mkdb::DType dt, mkdb::Encoding enc, uint8_t cw, uint8_t fl) {
+                    std::memset(&d, 0, sizeof(d));
+                    std::strncpy(d.name, nm, sizeof(d.name) - 1);
+                    d.dtype = static_cast<uint8_t>(dt);
+                    d.encoding = static_cast<uint8_t>(enc);
+                    d.code_width = cw;
+                    d.flags = fl;
+                };
+                set_d(cols[0], "ts",     mkdb::DType::TimestampNs, src.column("ts").encoding(),     0, mkdb::kColFlagSorted);
+                set_d(cols[1], "sym",    mkdb::DType::Symbol,      mkdb::Encoding::Dict, src.column("sym").code_width(), 0);
+                set_d(cols[2], "price",  mkdb::DType::Int64,       mkdb::Encoding::ForBp,           0, mkdb::kColFlagScaled);
+                set_d(cols[3], "volume", mkdb::DType::Int64,       src.column("volume").encoding(), 0, 0);
+                set_d(cols[4], "side",   mkdb::DType::Uint8,       mkdb::Encoding::Raw,             0, 0);
+                mkdb::Table::write_manifest(dec_dir, n, 0, cols);
+            }
+            mkdb::Database db;
+            mount_all(db, data_dir);
+            for (const auto& nm : db.names()) std::cout << "\n" << db.table(nm).describe();
+            return 0;
+        }
+
         if (do_gen) {
             mkdb::GenConfig cfg;
             cfg.data_dir = data_dir;
@@ -71,6 +127,7 @@ int main(int argc, char** argv) {
             cfg.quote_rows = quotes;
             cfg.num_syms = syms;
             cfg.build_parted = build_parted;
+            cfg.scaled_price = scaled_price;
             mkdb::generate_market_data(cfg, true);
             mkdb::Database db;
             mount_all(db, data_dir);

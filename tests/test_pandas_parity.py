@@ -76,9 +76,36 @@ def main():
         assert_close(cpp["aj_avg_spread"], float(spread.mean()), 1e-12, "aj_avg_spread")
         assert_close(cpp["aj_avg_eff_half"], float(eff_half.mean()), 1e-12, "aj_avg_eff_half")
 
+        # 6. Stddev (population, ddof=0)
+        assert_close(cpp["stddev"], float(trades["price"].std(ddof=0)), 1e-10, "stddev")
+
+        # 7. Asof join with 10s tolerance
+        joined_tol = pd.merge_asof(
+            trades.sort_values("ts"),
+            quotes.sort_values("ts"),
+            on="ts",
+            by="sym",
+            direction="backward",
+            tolerance=10_000_000_000,
+        )
+        matched_tol = joined_tol.dropna(subset=["bid", "ask"])
+        assert cpp["aj_tol_matched"] == len(matched_tol), (
+            f"aj_tol_matched {cpp['aj_tol_matched']} != {len(matched_tol)}"
+        )
+
+        # 8. Time-based rolling VWAP (50s inclusive window: t - t_head <= 50s)
+        dt_idx = pd.to_datetime(trades["ts"], unit="ns")
+        pv_ts = pd.Series(pv, index=dt_idx)
+        v_ts = pd.Series(trades["volume"].to_numpy(dtype=np.float64), index=dt_idx)
+        rvw50s = (pv_ts.rolling("50s", closed="both").sum() / v_ts.rolling("50s", closed="both").sum()).to_numpy()
+        assert_close(cpp["rolling_vwap_50s_sum"], float(rvw50s.sum()), 1e-9, "rolling_vwap_50s_sum")
+        assert_close(cpp["rolling_vwap_50s_last"], float(rvw50s[-1]), 1e-12, "rolling_vwap_50s_last")
+
         print("[PASS] Pandas/NumPy parity verified on 20,000 trades x 5,000 quotes:")
-        print(f"       VWAP={vwap:.6f}, EMA_last={ema[-1]:.6f}, OHLCV_bars={len(grp)}, "
-              f"AJ_matched={len(matched)}/{len(joined)}, avg_spread={spread.mean():.6f}")
+        print(f"       VWAP={vwap:.6f}, std={trades['price'].std(ddof=0):.6f}, "
+              f"EMA_last={ema[-1]:.6f}, rvw50s_last={rvw50s[-1]:.6f}, "
+              f"OHLCV_bars={len(grp)}, AJ_matched={len(matched)}/{len(joined)}, "
+              f"AJ_tol10s={len(matched_tol)}, avg_spread={spread.mean():.6f}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

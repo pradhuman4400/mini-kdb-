@@ -306,41 +306,21 @@ int main(int argc, char** argv) {
         record("q6_global_vwap", mkdb::backend_name(bk), b_price + b_vol_log, b_price + b_vol_phy, ms, chk.str());
     }
 
-    // Q7: Filtered VWAP (sym = 'AAPL', builds bitmask + lazy block decode!)
-    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2}) {
-        std::vector<uint64_t> mask((n + 63) >> 6, 0);
-        mkdb::VwapResult r;
-        double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
-            mkdb::k_filter_sym_u8_mask(sym_col.as_u8(), n, target_sym, mask.data(), bk);
-            alignas(32) int64_t vbuf[mkdb::kBlockSize];
-            double pv = 0.0, vs = 0.0;
-            uint64_t cnt = 0;
-            size_t nb = mkdb::num_blocks(n);
-            for (size_t b = 0; b < nb; ++b) {
-                size_t s = b << mkdb::kBlockShift;
-                size_t take = std::min<size_t>(mkdb::kBlockSize, n - s);
-                size_t w0 = s >> 6, w1 = (s + take + 63) >> 6;
-                bool any = false;
-                for (size_t w = w0; w < w1; ++w) if (mask[w]) { any = true; break; }
-                if (!any) continue;
-                mkdb::decode_block_i64(vol_col.encoding(), vol_col.block_payload(b), vol_col.block_meta()[b], vbuf, bk);
-                if (bk == mkdb::Backend::Scalar) {
-                    auto p = mkdb::scalar_k::vwap_f64_i64_masked(price + s, vbuf, mask.data() + w0, take);
-                    pv += p.pv_sum; vs += p.vol_sum; cnt += p.count;
-                } else {
-                    auto p = mkdb::avx2_k::vwap_f64_i64_masked(price + s, vbuf, mask.data() + w0, take);
-                    pv += p.pv_sum; vs += p.vol_sum; cnt += p.count;
-                }
-            }
-            r = {pv, vs, cnt};
-        });
-        std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "vwap=" << r.vwap() << " cnt=" << r.count;
-        record("q7_filtered_vwap_sym", mkdb::backend_name(bk), b_price + b_vol_log + b_sym_log, b_price + b_vol_phy + b_sym_phy, ms, chk.str());
+    // Q7: Filtered VWAP (sym = 'AAPL', zero-mask fused scan + lazy block decode!)
+    if (sym_col.code_width() == 1) {
+        for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
+            mkdb::VwapResult r;
+            double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
+                r = mkdb::k_filtered_vwap_sym_u8(price, sym_col.as_u8(), vol_col, 0, n, target_sym, bk);
+            });
+            std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "vwap=" << r.vwap() << " cnt=" << r.count;
+            record("q7_filtered_vwap_sym", mkdb::backend_name(bk), b_price + b_vol_log + b_sym_log, b_price + b_vol_phy + b_sym_phy, ms, chk.str());
+        }
     }
 
     // Q8: Rolling VWAP (window=100)
     if (!skip_rolling) {
-        for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2}) {
+        for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
             mkdb::RollingDigest rd;
             double ms = time_median_ms(1, std::min(iters, 3), [&]() {
                 rd = mkdb::k_rolling_vwap_col(price, vol_col, 0, n, 100, nullptr, bk);
@@ -350,16 +330,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Q9: EMA (alpha = 0.05) - affine prefix-scan AVX2 vs scalar/autovec
-    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::AutoVec, mkdb::Backend::Avx2}) {
+    // Q9: EMA (alpha = 0.05) - affine prefix-scan AVX2 vs scalar/autovec/MT-AVX2
+    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::AutoVec, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
         mkdb::EmaDigest ed;
         double ms = time_median_ms(warmup, iters, [&]() { ed = mkdb::k_ema_f64(price, n, 0.05, nullptr, bk); });
         std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "last=" << ed.last;
         record("q9_ema_005", mkdb::backend_name(bk), b_price, b_price, ms, chk.str());
     }
 
-    // Q10: OHLCV 1s bars across 100M ticks
-    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2}) {
+    // Q10: OHLCV 1s bars across 100M ticks (fused single-pass per bar + parallel bar-aligned MT!)
+    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
         size_t nbars = 0;
         double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
             auto bars = mkdb::k_ohlcv_bars(trades, 1000000000LL, false, -1, 0, n, bk);
@@ -368,20 +348,77 @@ int main(int argc, char** argv) {
         record("q10_ohlcv_1s", mkdb::backend_name(bk), b_ts_log + b_price + b_vol_log, b_ts_phy + b_price + b_vol_phy, ms, "bars=" + std::to_string(nbars));
     }
 
-    // Q11: Asof join (trades x quotes)
+    // Q11: Asof join (trades x quotes) - parallel time-partitioned O(N+M) dense-array merge!
     if (has_quotes) {
         uint64_t qn = quotes.row_count();
         uint64_t aj_log = b_ts_log + b_sym_log + b_price + qn * (8 + 8 + 8 + 8);
         uint64_t aj_phy = b_ts_phy + b_sym_phy + b_price +
                           quotes.column("ts").compressed_bytes() + quotes.column("sym").compressed_bytes() +
                           quotes.column("bid").compressed_bytes() + quotes.column("ask").compressed_bytes();
-        for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2}) {
+        for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
             mkdb::AjSummary aj;
             double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
                 aj = mkdb::k_asof_join(trades, quotes, -1, 0, nullptr, bk);
             });
             std::ostringstream chk; chk << std::fixed << std::setprecision(5) << "matched=" << aj.matched << " spr=" << aj.avg_spread();
             record("q11_asof_join", mkdb::backend_name(bk), aj_log, aj_phy, ms, chk.str());
+        }
+    }
+
+    // Q12: Fused single-pass multi-aggregate (count, min, max, avg, stddev, vwap)
+    for (mkdb::Backend bk : {mkdb::Backend::Scalar, mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
+        mkdb::FullAggResult fa;
+        double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
+            fa = mkdb::k_full_agg_col(price, &vol_col, 0, n, bk);
+        });
+        std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "std=" << fa.stddev(0) << " vwap=" << fa.vwap();
+        record("q12_fused_multi_agg", mkdb::backend_name(bk), b_price + b_vol_log, b_price + b_vol_phy, ms, chk.str());
+    }
+
+    // Q13: TWAP (time-weighted average price)
+    for (mkdb::Backend bk : {mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
+        mkdb::TwapResult tw;
+        double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
+            tw = mkdb::k_twap(trades, 0, n, bk);
+        });
+        std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "twap=" << tw.twap();
+        record("q13_twap", mkdb::backend_name(bk), b_price + b_ts_log, b_price + b_ts_phy, ms, chk.str());
+    }
+
+    // Q14: Parted (`p#`) single-ticker AAPL VWAP vs time-sorted q7!
+    std::string parted_dir = (fs::path(data_dir) / "trades_parted").string();
+    if (mkdb::file_exists((fs::path(parted_dir) / "table.meta").string())) {
+        mkdb::Table parted = mkdb::Table::open(parted_dir);
+        const auto& psym = parted.column("sym");
+        mkdb::PartedEntry pe = psym.parted().range(target_sym);
+        size_t p_len = static_cast<size_t>(pe.end_row - pe.start_row);
+        const double* p_price = parted.column("price").as_double();
+        const auto& p_vol = parted.column("volume");
+        uint64_t p_phy = p_len * 8 + (p_len * p_vol.compressed_bytes()) / n;
+        mkdb::VwapResult r;
+        double ms = time_median_ms(warmup, iters, [&]() {
+            r = mkdb::k_vwap_col_f64_i64(p_price, p_vol, static_cast<size_t>(pe.start_row), p_len, mkdb::Backend::MtAvx2);
+        });
+        std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "vwap=" << r.vwap() << " cnt=" << r.count << " (p# slice)";
+        record("q14_parted_aapl_vwap", "mt_avx2", b_price + b_vol_log + b_sym_log, p_phy, ms, chk.str());
+    }
+
+    // Q15: Decimal64 (price_cents FOR_BP) compression + VWAP!
+    std::string dec_dir = (fs::path(data_dir) / "trades_dec").string();
+    if (mkdb::file_exists((fs::path(dec_dir) / "table.meta").string())) {
+        mkdb::Table tdec = mkdb::Table::open(dec_dir);
+        const auto& dp = tdec.column("price");
+        const auto& dv = tdec.column("volume");
+        std::cout << "\n" << tdec.describe() << "\n";
+        for (mkdb::Backend bk : {mkdb::Backend::Avx2, mkdb::Backend::MtAvx2}) {
+            mkdb::VwapResult r;
+            double ms = time_median_ms(warmup, std::min(iters, 3), [&]() {
+                r = (bk == mkdb::Backend::MtAvx2)
+                  ? mkdb::mt_k::vwap_scaled_cols(dp, dv, dp.scale(), 0, n)
+                  : mkdb::avx2_k::vwap_scaled_cols(dp, dv, dp.scale(), 0, n);
+            });
+            std::ostringstream chk; chk << std::fixed << std::setprecision(4) << "vwap=" << r.vwap() << " (dec64)";
+            record("q15_dec64_vwap", mkdb::backend_name(bk), b_price + b_vol_log, dp.compressed_bytes() + dv.compressed_bytes(), ms, chk.str());
         }
     }
 

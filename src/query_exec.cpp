@@ -104,6 +104,76 @@ bool eval_cmp_f64(double a, CmpOp op, double b) {
     return false;
 }
 
+std::vector<uint64_t> eval_single_predicate(const Table& tbl, const Predicate& pp,
+                                            size_t start_row, size_t range_n, Backend b,
+                                            uint64_t& log_bytes, uint64_t& phy_bytes) {
+    size_t n_words = (range_n + 63) >> 6;
+    std::vector<uint64_t> cur(n_words, 0);
+    if (range_n == 0) return cur;
+    uint64_t n = tbl.row_count();
+
+    if (pp.col == "sym") {
+        const Column& sc = tbl.column("sym");
+        log_bytes += range_n * 8;
+        phy_bytes += range_n * sc.code_width();
+        std::vector<uint32_t> sids;
+        if (pp.kind == Predicate::Kind::Cmp && pp.op == CmpOp::Eq) {
+            int32_t id = sc.dict().find_or_neg(pp.str_val);
+            if (id >= 0) sids.push_back(static_cast<uint32_t>(id));
+        } else if (pp.kind == Predicate::Kind::InList) {
+            for (const auto& s : pp.str_list) {
+                int32_t id = sc.dict().find_or_neg(s);
+                if (id >= 0) sids.push_back(static_cast<uint32_t>(id));
+            }
+        }
+        for (uint32_t sid : sids) {
+            std::vector<uint64_t> tmp(n_words, 0);
+            if (sc.code_width() == 1) {
+                k_filter_sym_u8_mask(sc.as_u8() + start_row, range_n, static_cast<uint8_t>(sid), tmp.data(), b);
+            } else if (sc.code_width() == 2) {
+                if (b == Backend::Scalar) scalar_k::filter_sym_u16_mask(sc.as_u16() + start_row, range_n, static_cast<uint16_t>(sid), tmp.data());
+                else                      avx2_k::filter_sym_u16_mask(sc.as_u16() + start_row, range_n, static_cast<uint16_t>(sid), tmp.data());
+            } else {
+                const uint32_t* p = sc.as_u32() + start_row;
+                for (size_t i = 0; i < range_n; ++i) if (p[i] == sid) tmp[i >> 6] |= (1ULL << (i & 63));
+            }
+            mask_or(cur.data(), tmp.data(), n_words);
+        }
+    } else if (tbl.column(pp.col).dtype() == DType::Double) {
+        const Column& dc = tbl.column(pp.col);
+        log_bytes += range_n * 8;
+        phy_bytes += range_n * 8;
+        if (pp.kind == Predicate::Kind::Between) {
+            std::vector<uint64_t> m2(n_words, 0);
+            k_filter_mask_f64(dc.as_double() + start_row, range_n, CmpOp::Ge, pp.num_val, cur.data(), b);
+            k_filter_mask_f64(dc.as_double() + start_row, range_n, CmpOp::Le, pp.num_hi, m2.data(), b);
+            mask_and(cur.data(), m2.data(), n_words);
+        } else {
+            k_filter_mask_f64(dc.as_double() + start_row, range_n, pp.op, pp.num_val, cur.data(), b);
+        }
+    } else {
+        const Column& ic = tbl.column(pp.col);
+        double scale = ic.is_scaled() ? ic.scale() : 1.0;
+        log_bytes += range_n * 8;
+        phy_bytes += (range_n * ic.compressed_bytes()) / std::max<uint64_t>(1, n);
+        std::vector<int64_t> buf(kBlockSize);
+        size_t pos = 0;
+        while (pos < range_n) {
+            size_t take = std::min<size_t>(kBlockSize, range_n - pos);
+            k_decode_i64_range(ic, start_row + pos, take, buf.data(), b);
+            for (size_t k = 0; k < take; ++k) {
+                double v = static_cast<double>(buf[k]) * scale;
+                bool ok = (pp.kind == Predicate::Kind::Between)
+                        ? (v >= pp.num_val && v <= pp.num_hi)
+                        : eval_cmp_f64(v, pp.op, pp.num_val);
+                if (ok) cur[(pos + k) >> 6] |= (1ULL << ((pos + k) & 63));
+            }
+            pos += take;
+        }
+    }
+    return cur;
+}
+
 } // namespace
 
 QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req_backend) {
@@ -119,39 +189,43 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
 
     uint64_t t0 = now_ns();
 
-    // Extract symbol filter if present (for parted slice / fast sym mask)
     int32_t single_sym = -1;
     std::vector<uint32_t> multi_syms;
     bool sym_impossible = false;
+    bool has_or = (plan.where_or.size() > 1);
 
-    for (const auto& pred : plan.where) {
-        if (pred.col == "sym" && tbl.has_column("sym")) {
-            const Column& sc = tbl.column("sym");
-            if (pred.kind == Predicate::Kind::Cmp && pred.op == CmpOp::Eq) {
-                int32_t id = sc.dict().find_or_neg(pred.str_val);
-                if (id < 0) sym_impossible = true;
-                else { single_sym = id; multi_syms.push_back(static_cast<uint32_t>(id)); }
-            } else if (pred.kind == Predicate::Kind::InList) {
-                for (const auto& s : pred.str_list) {
-                    int32_t id = sc.dict().find_or_neg(s);
-                    if (id >= 0) multi_syms.push_back(static_cast<uint32_t>(id));
+    if (!has_or) {
+        for (const auto& pred : plan.where) {
+            if (pred.col == "sym" && tbl.has_column("sym")) {
+                const Column& sc = tbl.column("sym");
+                if (pred.kind == Predicate::Kind::Cmp && pred.op == CmpOp::Eq) {
+                    int32_t id = sc.dict().find_or_neg(pred.str_val);
+                    if (id < 0) sym_impossible = true;
+                    else { single_sym = id; multi_syms.push_back(static_cast<uint32_t>(id)); }
+                } else if (pred.kind == Predicate::Kind::InList) {
+                    for (const auto& s : pred.str_list) {
+                        int32_t id = sc.dict().find_or_neg(s);
+                        if (id >= 0) multi_syms.push_back(static_cast<uint32_t>(id));
+                    }
+                    if (multi_syms.empty()) sym_impossible = true;
+                    else if (multi_syms.size() == 1) single_sym = static_cast<int32_t>(multi_syms[0]);
                 }
-                if (multi_syms.empty()) sym_impossible = true;
-                else if (multi_syms.size() == 1) single_sym = static_cast<int32_t>(multi_syms[0]);
             }
         }
     }
 
-    // ---- Case 1: ASOF JOIN ----
+    // ---- Case 1: ASOF JOIN (with optional tolerance_ns!) ----
     if (plan.is_aj || (!plan.items.empty() && plan.items[0].func == AggFunc::AjStats)) {
         std::string rname = plan.right_table.empty() ? "quotes" : plan.right_table;
         const Table& quotes = db.table(rname);
-        ptxt << "  Operator: Linear O(N+M) Dense-Array Asof Join aj(" << plan.table_name << ", " << rname << ")\n";
+        ptxt << "  Operator: Parallel O(N+M) Dense-Array Asof Join aj(" << plan.table_name << ", " << rname;
+        if (plan.aj_tolerance_ns >= 0) ptxt << ", tol=" << plan.aj_tolerance_ns << "ns";
+        ptxt << ")\n";
         std::vector<AjRow> sample_rows;
         bool want_rows = (!plan.items.empty() && plan.items[0].func == AggFunc::AjStats);
         AjSummary aj = k_asof_join(tbl, quotes, single_sym,
                                    want_rows ? plan.limit : 0,
-                                   want_rows ? &sample_rows : nullptr, b);
+                                   want_rows ? &sample_rows : nullptr, b, plan.aj_tolerance_ns);
         res.rows_scanned = n + quotes.row_count();
         res.rows_matched = aj.matched;
         res.logical_bytes = tbl.column("ts").uncompressed_bytes() + tbl.column("sym").uncompressed_bytes() +
@@ -162,7 +236,6 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                              tbl.column("price").compressed_bytes() + quotes.column("ts").compressed_bytes() +
                              quotes.column("sym").compressed_bytes() + quotes.column("bid").compressed_bytes() +
                              quotes.column("ask").compressed_bytes();
-
         if (want_rows) {
             res.columns = {"ts", "sym", "price", "bid", "ask", "mid", "spread"};
             const auto& dict = tbl.column("sym").dict();
@@ -196,17 +269,16 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
     }
 
     // ---- Row Range Clipping (sorted ts binary search OR parted `p#` index!) ----
-    size_t start_row = 0;
-    size_t end_row = n;
+    size_t start_row = 0, end_row = n;
     if (sym_impossible) {
         start_row = end_row = 0;
-    } else if (tbl.is_parted() && single_sym >= 0 && tbl.column("sym").is_parted()) {
+    } else if (!has_or && tbl.is_parted() && single_sym >= 0 && tbl.column("sym").is_parted()) {
         PartedEntry pe = tbl.column("sym").parted().range(static_cast<uint32_t>(single_sym));
         start_row = static_cast<size_t>(pe.start_row);
         end_row = static_cast<size_t>(pe.end_row);
         res.blocks_pruned = (n - (end_row - start_row)) >> kBlockShift;
         ptxt << "  Access: Parted `p#` slice [" << start_row << ", " << end_row << ")\n";
-    } else if (tbl.has_column("ts") && tbl.column("ts").is_sorted()) {
+    } else if (!has_or && tbl.has_column("ts") && tbl.column("ts").is_sorted()) {
         const Column& ts_col = tbl.column("ts");
         for (const auto& pred : plan.where) {
             if (pred.col != "ts") continue;
@@ -235,7 +307,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
         int64_t bar_ns = plan.items[0].param_i64;
         bool by_sym = (plan.by_col == "sym");
         ptxt << "  Operator: OHLCV(" << (bar_ns / 1000000000LL) << "s)"
-             << (by_sym ? " BY sym" : "") << "\n";
+             << (by_sym ? " BY sym" : "") << " [fused single-pass per bar]\n";
         auto bars = k_ohlcv_bars(tbl, bar_ns, by_sym,
                                  (tbl.is_parted() ? -1 : single_sym), start_row, end_row, b);
         res.rows_matched = bars.size();
@@ -260,83 +332,104 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
         return res;
     }
 
-    // ---- Build selection mask if non-range filters exist ----
-    std::vector<const Predicate*> post_preds;
-    for (const auto& pred : plan.where) {
-        if (pred.col == "ts" && tbl.column("ts").is_sorted()) continue;
-        if (pred.col == "sym" && tbl.is_parted() && single_sym >= 0) continue;
-        post_preds.push_back(&pred);
+    // ---- Fast Path A: Zero-mask fused single-symbol VWAP (`WHERE sym = 'X'` on 1B dict codes) ----
+    if (!has_or && plan.items.size() == 1 && plan.items[0].func == AggFunc::Vwap &&
+        plan.where.size() == 1 && plan.where[0].col == "sym" && plan.where[0].kind == Predicate::Kind::Cmp &&
+        plan.where[0].op == CmpOp::Eq && !sym_impossible && !tbl.is_parted() &&
+        tbl.column("sym").code_width() == 1 && tbl.column("price").dtype() == DType::Double) {
+        const Column& pc = tbl.column("price");
+        const Column& vc = tbl.column("volume");
+        const Column& sc = tbl.column("sym");
+        VwapResult vw = k_filtered_vwap_sym_u8(pc.as_double(), sc.as_u8(), vc, start_row, range_n,
+                                               static_cast<uint8_t>(single_sym), b);
+        ptxt << "  Operator: Zero-Mask Fused sym=='" << plan.where[0].str_val << "' + VWAP\n";
+        res.columns = {plan.items[0].alias};
+        res.rows.push_back({fmt_num(vw.vwap(), 4)});
+        res.rows_matched = vw.count;
+        res.logical_bytes = range_n * (8 + 8 + 8);
+        res.physical_bytes = range_n * (8 + 1) + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
+        res.elapsed_ns = now_ns() - t0;
+        res.plan_text = ptxt.str();
+        return res;
     }
 
-    bool use_mask = !post_preds.empty();
+    // ---- Build selection mask for remaining WHERE predicates (AND or DNF OR!) ----
+    std::vector<const Predicate*> post_preds;
+    if (!has_or) {
+        for (const auto& pred : plan.where) {
+            if (pred.col == "ts" && tbl.column("ts").is_sorted()) continue;
+            if (pred.col == "sym" && tbl.is_parted() && single_sym >= 0) continue;
+            post_preds.push_back(&pred);
+        }
+    }
+
+    bool use_mask = has_or || !post_preds.empty();
     std::vector<uint64_t> mask;
     uint64_t matched = range_n;
     if (use_mask && range_n > 0) {
         size_t n_words = (range_n + 63) >> 6;
-        mask.assign(n_words, ~0ULL);
-        for (const Predicate* pp : post_preds) {
-            std::vector<uint64_t> cur(n_words, 0);
-            if (pp->col == "sym") {
-                const Column& sc = tbl.column("sym");
-                res.logical_bytes += range_n * 8;
-                res.physical_bytes += range_n * sc.code_width();
-                for (uint32_t sid : multi_syms) {
-                    std::vector<uint64_t> tmp(n_words, 0);
-                    if (sc.code_width() == 1) {
-                        k_filter_sym_u8_mask(sc.as_u8() + start_row, range_n, static_cast<uint8_t>(sid), tmp.data(), b);
-                    } else if (sc.code_width() == 2) {
-                        if (b == Backend::Scalar) {
-                            scalar_k::filter_sym_u16_mask(sc.as_u16() + start_row, range_n, static_cast<uint16_t>(sid), tmp.data());
-                        } else {
-                            avx2_k::filter_sym_u16_mask(sc.as_u16() + start_row, range_n, static_cast<uint16_t>(sid), tmp.data());
-                        }
-                    } else {
-                        const uint32_t* p = sc.as_u32() + start_row;
-                        for (size_t i = 0; i < range_n; ++i) if (p[i] == sid) tmp[i >> 6] |= (1ULL << (i & 63));
-                    }
-                    mask_or(cur.data(), tmp.data(), n_words);
+        if (has_or) {
+            mask.assign(n_words, 0);
+            for (const auto& conj : plan.where_or) {
+                std::vector<uint64_t> gm(n_words, ~0ULL);
+                for (const auto& pp : conj) {
+                    auto cm = eval_single_predicate(tbl, pp, start_row, range_n, b, res.logical_bytes, res.physical_bytes);
+                    mask_and(gm.data(), cm.data(), n_words);
                 }
-                ptxt << "  Filter: DICT sym scan (" << (int)sc.code_width() << "B codes, "
-                     << multi_syms.size() << " target(s))\n";
-            } else if (tbl.column(pp->col).dtype() == DType::Double) {
-                const Column& dc = tbl.column(pp->col);
-                res.logical_bytes += range_n * 8;
-                res.physical_bytes += range_n * 8;
-                if (pp->kind == Predicate::Kind::Between) {
-                    std::vector<uint64_t> m2(n_words, 0);
-                    k_filter_mask_f64(dc.as_double() + start_row, range_n, CmpOp::Ge, pp->num_val, cur.data(), b);
-                    k_filter_mask_f64(dc.as_double() + start_row, range_n, CmpOp::Le, pp->num_hi, m2.data(), b);
-                    mask_and(cur.data(), m2.data(), n_words);
-                } else {
-                    k_filter_mask_f64(dc.as_double() + start_row, range_n, pp->op, pp->num_val, cur.data(), b);
-                }
-                ptxt << "  Filter: SIMD double predicate on " << pp->col << "\n";
-            } else if (tbl.column(pp->col).dtype() == DType::Int64 || tbl.column(pp->col).dtype() == DType::TimestampNs) {
-                const Column& ic = tbl.column(pp->col);
-                res.logical_bytes += range_n * 8;
-                res.physical_bytes += (range_n * ic.compressed_bytes()) / std::max<uint64_t>(1, n);
-                std::vector<int64_t> buf(kBlockSize);
-                size_t pos = 0;
-                while (pos < range_n) {
-                    size_t take = std::min<size_t>(kBlockSize, range_n - pos);
-                    k_decode_i64_range(ic, start_row + pos, take, buf.data(), b);
-                    for (size_t k = 0; k < take; ++k) {
-                        int64_t v = buf[k];
-                        bool ok = (pp->kind == Predicate::Kind::Between)
-                                ? (v >= static_cast<int64_t>(pp->num_val) && v <= static_cast<int64_t>(pp->num_hi))
-                                : eval_cmp_f64(static_cast<double>(v), pp->op, pp->num_val);
-                        if (ok) cur[(pos + k) >> 6] |= (1ULL << ((pos + k) & 63));
-                    }
-                    pos += take;
-                }
+                mask_or(mask.data(), gm.data(), n_words);
             }
-            mask_and(mask.data(), cur.data(), n_words);
+            ptxt << "  Filter: DNF OR (" << plan.where_or.size() << " branch(es))\n";
+        } else {
+            mask.assign(n_words, ~0ULL);
+            for (const Predicate* pp : post_preds) {
+                auto cm = eval_single_predicate(tbl, *pp, start_row, range_n, b, res.logical_bytes, res.physical_bytes);
+                mask_and(mask.data(), cm.data(), n_words);
+            }
         }
         matched = mask_popcount(mask.data(), range_n);
     }
     res.rows_matched = matched;
 
-    // ---- Execute Aggregate / Time-Series Items ----
+    // ---- Fast Path B: Fused Single-Pass Multi-Aggregate Planner (no mask, raw double price!) ----
+    bool can_fuse = (!use_mask && range_n > 0 && tbl.has_column("price") &&
+                     tbl.column("price").dtype() == DType::Double && !plan.items.empty());
+    bool need_vol = false;
+    for (const auto& it : plan.items) {
+        bool ok_fn = (it.func == AggFunc::Count) ||
+                     (it.func == AggFunc::Vwap) ||
+                     ((it.func == AggFunc::Sum || it.func == AggFunc::Min || it.func == AggFunc::Max ||
+                       it.func == AggFunc::Avg || it.func == AggFunc::Stddev) && it.col == "price");
+        if (!ok_fn) { can_fuse = false; break; }
+        if (it.func == AggFunc::Vwap) need_vol = true;
+    }
+    if (can_fuse && (plan.items.size() > 1 || plan.items[0].func == AggFunc::Stddev)) {
+        const Column& pc = tbl.column("price");
+        const Column* vc = need_vol ? &tbl.column("volume") : nullptr;
+        FullAggResult fa = k_full_agg_col(pc.as_double(), vc, start_row, range_n, b);
+        ptxt << "  Operator: Fused Single-Pass Multi-Aggregate (" << plan.items.size() << " exprs, 1 scan)\n";
+        std::vector<std::string> row_out;
+        for (const auto& it : plan.items) {
+            res.columns.push_back(it.alias);
+            switch (it.func) {
+                case AggFunc::Count:  row_out.push_back(std::to_string(fa.count)); break;
+                case AggFunc::Sum:    row_out.push_back(fmt_num(fa.sum, 2)); break;
+                case AggFunc::Min:    row_out.push_back(fmt_num(fa.min_v, 4)); break;
+                case AggFunc::Max:    row_out.push_back(fmt_num(fa.max_v, 4)); break;
+                case AggFunc::Avg:    row_out.push_back(fmt_num(fa.mean(), 4)); break;
+                case AggFunc::Stddev: row_out.push_back(fmt_num(fa.stddev(0), 4)); break;
+                case AggFunc::Vwap:   row_out.push_back(fmt_num(fa.vwap(), 4)); break;
+                default: row_out.push_back("0"); break;
+            }
+        }
+        res.rows.push_back(std::move(row_out));
+        res.logical_bytes += range_n * (need_vol ? 16 : 8);
+        res.physical_bytes += range_n * 8 + (need_vol ? (range_n * vc->compressed_bytes()) / std::max<uint64_t>(1, n) : 0);
+        res.elapsed_ns = now_ns() - t0;
+        res.plan_text = ptxt.str();
+        return res;
+    }
+
+    // ---- General Item Execution ----
     std::vector<std::string> row_out;
     for (const auto& it : plan.items) {
         res.columns.push_back(it.alias);
@@ -346,21 +439,41 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
         }
         if (it.func == AggFunc::Count) {
             row_out.push_back(std::to_string(matched));
+        } else if (it.func == AggFunc::Twap) {
+            TwapResult tw = k_twap(tbl, start_row, end_row, b);
+            res.logical_bytes += range_n * 16;
+            res.physical_bytes += range_n * 8 + (range_n * tbl.column("ts").compressed_bytes()) / std::max<uint64_t>(1, n);
+            row_out.push_back(fmt_num(tw.twap(), 4));
+        } else if (it.func == AggFunc::RollingVwapTime) {
+            RollingDigest rd = k_rolling_vwap_time_ns(tbl, it.param_i64, start_row, end_row,
+                                                      (tbl.is_parted() ? -1 : single_sym), b);
+            res.logical_bytes += range_n * 24;
+            res.physical_bytes += range_n * 8 +
+                (range_n * (tbl.column("ts").compressed_bytes() + tbl.column("volume").compressed_bytes())) / std::max<uint64_t>(1, n);
+            row_out.push_back("last=" + fmt_num(rd.last, 4) + " min=" + fmt_num(rd.min_v, 4) + " max=" + fmt_num(rd.max_v, 4));
         } else if (it.func == AggFunc::Vwap) {
             const Column& pc = tbl.column("price");
             const Column& vc = tbl.column("volume");
             VwapResult vw;
-            if (!use_mask) {
+            if (!use_mask && pc.is_scaled()) {
+                vw = (b == Backend::MtAvx2)
+                    ? mt_k::vwap_scaled_cols(pc, vc, pc.scale(), start_row, range_n)
+                    : avx2_k::vwap_scaled_cols(pc, vc, pc.scale(), start_row, range_n);
+                res.logical_bytes += range_n * 16;
+                res.physical_bytes += (range_n * (pc.compressed_bytes() + vc.compressed_bytes())) / std::max<uint64_t>(1, n);
+                ptxt << "  Operator: Decimal64 Scaled VWAP (price " << encoding_name(pc.encoding())
+                     << " * " << pc.scale() << ")\n";
+            } else if (!use_mask) {
                 vw = k_vwap_col_f64_i64(pc.as_double(), vc, start_row, range_n, b);
+                res.logical_bytes += range_n * 16;
+                res.physical_bytes += range_n * 8 + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
             } else {
-                // Masked VWAP decoding volume blocks lazily!
                 alignas(32) int64_t vbuf[kBlockSize];
                 double pv = 0.0, vs = 0.0;
                 const double* price_p = pc.as_double() + start_row;
                 size_t pos = 0;
                 while (pos < range_n) {
                     size_t take = std::min<size_t>(kBlockSize, range_n - pos);
-                    // Check if any bit set in mask for this chunk (skip decompression entirely if empty!)
                     size_t w0 = pos >> 6, w1 = (pos + take + 63) >> 6;
                     bool any = false;
                     for (size_t w = w0; w < w1; ++w) if (mask[w]) { any = true; break; }
@@ -370,17 +483,15 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                         size_t idx = pos + k;
                         if (mask[idx >> 6] & (1ULL << (idx & 63))) {
                             double dv = static_cast<double>(vbuf[k]);
-                            pv += price_p[idx] * dv;
-                            vs += dv;
+                            pv += price_p[idx] * dv; vs += dv;
                         }
                     }
                     pos += take;
                 }
                 vw = {pv, vs, matched};
+                res.logical_bytes += range_n * 16;
+                res.physical_bytes += range_n * 8 + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
             }
-            res.logical_bytes += range_n * 16;
-            res.physical_bytes += range_n * 8 + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
-            ptxt << "  Operator: Fused VWAP (price RAW double + volume " << encoding_name(vc.encoding()) << ")\n";
             row_out.push_back(fmt_num(vw.vwap(), 4));
         } else if (it.func == AggFunc::RollingVwap) {
             const Column& pc = tbl.column("price");
@@ -389,11 +500,8 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             if (!use_mask) {
                 rd = k_rolling_vwap_col(pc.as_double(), vc, start_row, range_n, static_cast<size_t>(it.param_i64), nullptr, b);
             } else {
-                // Compact matched rows into contiguous L1-friendly buffers
-                std::vector<double> mp;
-                std::vector<int64_t> mv;
-                mp.reserve(static_cast<size_t>(matched));
-                mv.reserve(static_cast<size_t>(matched));
+                std::vector<double> mp; std::vector<int64_t> mv;
+                mp.reserve(static_cast<size_t>(matched)); mv.reserve(static_cast<size_t>(matched));
                 alignas(32) int64_t vbuf[kBlockSize];
                 const double* price_p = pc.as_double() + start_row;
                 size_t pos = 0;
@@ -407,8 +515,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                     for (size_t k = 0; k < take; ++k) {
                         size_t idx = pos + k;
                         if (mask[idx >> 6] & (1ULL << (idx & 63))) {
-                            mp.push_back(price_p[idx]);
-                            mv.push_back(vbuf[k]);
+                            mp.push_back(price_p[idx]); mv.push_back(vbuf[k]);
                         }
                     }
                     pos += take;
@@ -425,8 +532,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             if (!use_mask) {
                 ed = k_ema_f64(pc.as_double() + start_row, range_n, it.param_f64, nullptr, b);
             } else {
-                std::vector<double> mp;
-                mp.reserve(static_cast<size_t>(matched));
+                std::vector<double> mp; mp.reserve(static_cast<size_t>(matched));
                 const double* p = pc.as_double() + start_row;
                 std::vector<uint32_t> idxs(static_cast<size_t>(matched));
                 size_t cnt = k_compress_mask_indices(mask.data(), range_n, idxs.data(), b);
@@ -437,40 +543,56 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             res.physical_bytes += range_n * 8;
             row_out.push_back("last=" + fmt_num(ed.last, 4) + " min=" + fmt_num(ed.min_v, 4) + " max=" + fmt_num(ed.max_v, 4));
         } else {
-            // sum/min/max/avg on double or int64 column
             const Column& col = tbl.column(it.col);
-            if (col.dtype() == DType::Double) {
-                AggResult st;
-                if (!use_mask) {
-                    st = k_scan_stats_f64(col.as_double() + start_row, range_n, b);
-                } else {
-                    const double* p = col.as_double() + start_row;
-                    double sum = 0.0, mn = 0.0, mx = 0.0;
-                    bool first = true;
-                    size_t n_words = (range_n + 63) >> 6;
-                    for (size_t w = 0; w < n_words; ++w) {
-                        uint64_t word = mask[w];
-                        size_t base = w << 6;
-                        while (word) {
-                            uint64_t tz = static_cast<uint64_t>(__builtin_ctzll(word));
-                            size_t idx = base + static_cast<size_t>(tz);
-                            if (idx < range_n) {
-                                double v = p[idx];
-                                if (first) { mn = mx = v; first = false; }
-                                else { if (v < mn) mn = v; if (v > mx) mx = v; }
-                                sum += v;
-                            }
-                            word &= (word - 1);
-                        }
-                    }
-                    st = {sum, mn, mx, matched};
-                }
+            if (col.is_scaled()) {
+                AggResult st = (b == Backend::MtAvx2)
+                    ? mt_k::scan_stats_scaled_col(col, col.scale(), start_row, range_n)
+                    : avx2_k::scan_stats_scaled_col(col, col.scale(), start_row, range_n);
                 res.logical_bytes += range_n * 8;
-                res.physical_bytes += range_n * 8;
+                res.physical_bytes += (range_n * col.compressed_bytes()) / std::max<uint64_t>(1, n);
                 if (it.func == AggFunc::Sum) row_out.push_back(fmt_num(st.sum, 2));
                 else if (it.func == AggFunc::Min) row_out.push_back(fmt_num(st.min_v, 4));
                 else if (it.func == AggFunc::Max) row_out.push_back(fmt_num(st.max_v, 4));
                 else if (it.func == AggFunc::Avg) row_out.push_back(fmt_num(st.mean(), 4));
+                else row_out.push_back("N/A");
+            } else if (col.dtype() == DType::Double) {
+                if (it.func == AggFunc::Stddev && !use_mask) {
+                    FullAggResult fa = k_full_agg_col(col.as_double(), nullptr, start_row, range_n, b);
+                    res.logical_bytes += range_n * 8;
+                    res.physical_bytes += range_n * 8;
+                    row_out.push_back(fmt_num(fa.stddev(0), 4));
+                } else {
+                    AggResult st;
+                    if (!use_mask) st = k_scan_stats_f64(col.as_double() + start_row, range_n, b);
+                    else {
+                        const double* p = col.as_double() + start_row;
+                        double sum = 0.0, mn = 0.0, mx = 0.0;
+                        bool first = true;
+                        size_t n_words = (range_n + 63) >> 6;
+                        for (size_t w = 0; w < n_words; ++w) {
+                            uint64_t word = mask[w];
+                            size_t base = w << 6;
+                            while (word) {
+                                uint64_t tz = static_cast<uint64_t>(__builtin_ctzll(word));
+                                size_t idx = base + static_cast<size_t>(tz);
+                                if (idx < range_n) {
+                                    double v = p[idx];
+                                    if (first) { mn = mx = v; first = false; }
+                                    else { if (v < mn) mn = v; if (v > mx) mx = v; }
+                                    sum += v;
+                                }
+                                word &= (word - 1);
+                            }
+                        }
+                        st = {sum, mn, mx, matched};
+                    }
+                    res.logical_bytes += range_n * 8;
+                    res.physical_bytes += range_n * 8;
+                    if (it.func == AggFunc::Sum) row_out.push_back(fmt_num(st.sum, 2));
+                    else if (it.func == AggFunc::Min) row_out.push_back(fmt_num(st.min_v, 4));
+                    else if (it.func == AggFunc::Max) row_out.push_back(fmt_num(st.max_v, 4));
+                    else if (it.func == AggFunc::Avg) row_out.push_back(fmt_num(st.mean(), 4));
+                }
             } else {
                 IntAggResult st = k_scan_stats_i64_col(col, start_row, range_n, b);
                 res.logical_bytes += range_n * 8;

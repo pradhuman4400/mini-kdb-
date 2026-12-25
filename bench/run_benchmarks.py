@@ -292,17 +292,21 @@ def make_charts(full: dict, out_png: Path):
 
     # Order queries nicely
     q_order = [
-        ("q1_price_stats", "Price Stats\n(sum/min/max)"),
-        ("q2_filter_price_gt", "Filter\nprice > thr"),
-        ("q3_filter_sym_dict", "Sym Dict Filter\n(uint8 32x)"),
-        ("q4_ts_delta_scan", "TS Delta\nDecode Scan"),
-        ("q5_ts_between_zm", "TS Between\n(Zone Map)"),
+        ("q1_price_stats", "Price Stats"),
+        ("q2_filter_price_gt", "Filter\nprice>thr"),
+        ("q3_filter_sym_dict", "Sym Dict\n(uint8)"),
+        ("q4_ts_delta_scan", "TS Delta\nScan"),
+        ("q5_ts_between_zm", "TS Between\n(ZM Skip)"),
         ("q6_global_vwap", "Global\nVWAP"),
-        ("q7_filtered_vwap_sym", "Filtered VWAP\n(AAPL)"),
-        ("q8_rolling_vwap_100", "Rolling VWAP\n(W=100)"),
-        ("q9_ema_005", "EMA\n(alpha=0.05)"),
-        ("q10_ohlcv_1s", "OHLCV\n(1s Bars)"),
-        ("q11_asof_join", "Asof Join\n(100M x 20M)"),
+        ("q7_filtered_vwap_sym", "Sym VWAP\n(time-sort)"),
+        ("q14_parted_aapl_vwap", "Sym VWAP\n(parted p#)"),
+        ("q15_dec64_vwap", "Dec64\nVWAP"),
+        ("q8_rolling_vwap_100", "Rolling\nVWAP 100"),
+        ("q9_ema_005", "EMA\n(0.05)"),
+        ("q10_ohlcv_1s", "OHLCV\n(1s)"),
+        ("q11_asof_join", "Asof Join\n100Mx20M"),
+        ("q12_fused_multi_agg", "Fused 6-Agg\n+Stddev"),
+        ("q13_twap", "TWAP"),
     ]
     present = [(k, lbl) for k, lbl in q_order if k in by_q]
 
@@ -342,7 +346,7 @@ def make_charts(full: dict, out_png: Path):
     ax1.set_yscale("log")
     ax1.set_ylim(0.04, 45000)
     ax1.set_xticks(x)
-    ax1.set_xticklabels([lbl for _, lbl in present], color="#e6edf3", fontsize=8.5)
+    ax1.set_xticklabels([lbl for _, lbl in present], color="#e6edf3", fontsize=7.6)
     style_ax(ax1, f"mkdb Throughput on {full['trade_rows']/1e6:.0f}M Rows — Queries / sec (log scale, higher is better)", "Queries / sec")
     ax1.set_title(f"mkdb Throughput on {full['trade_rows']/1e6:.0f}M Rows — Queries / sec (log scale, higher is better)",
                   color="#f0f4f8", fontsize=12, fontweight="bold", pad=34)
@@ -351,7 +355,7 @@ def make_charts(full: dict, out_png: Path):
 
     # Panel 2 (bottom left): Effective Logical Memory Bandwidth (GB/s) for key scan/compute queries
     ax2 = fig.add_subplot(gs[1, 0])
-    bw_qs = [k for k in ["q1_price_stats", "q2_filter_price_gt", "q3_filter_sym_dict", "q4_ts_delta_scan", "q6_global_vwap", "q9_ema_005"] if k in by_q]
+    bw_qs = [k for k in ["q1_price_stats", "q2_filter_price_gt", "q3_filter_sym_dict", "q4_ts_delta_scan", "q6_global_vwap", "q7_filtered_vwap_sym", "q9_ema_005", "q12_fused_multi_agg"] if k in by_q]
     bw_labels = [dict(q_order)[k].replace("\n", " ") for k in bw_qs]
     x2 = np.arange(len(bw_qs))
     bw_b = [("scalar", "Scalar C++", "#7f8c8d"), ("avx2", "AVX2 1T", "#2ecc71"), ("mt_avx2", "MT-AVX2", "#8e44ad"), ("numpy", "NumPy", "#f29e4c")]

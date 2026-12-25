@@ -172,6 +172,10 @@ public:
             plan.table_name = expect_ident();
             expect(TokKind::Comma);
             plan.right_table = expect_ident();
+            if (peek().kind == TokKind::Comma) {
+                eat();
+                plan.aj_tolerance_ns = parse_duration_ns(eat().text);
+            }
             expect(TokKind::RParen);
         } else {
             plan.table_name = expect_ident();
@@ -275,6 +279,16 @@ private:
             expect(TokKind::RParen);
             it.func = AggFunc::Avg;
             it.alias = "avg_" + it.col;
+        } else if (fn == "STDDEV" || fn == "STD") {
+            it.col = expect_ident();
+            expect(TokKind::RParen);
+            it.func = AggFunc::Stddev;
+            it.alias = "std_" + it.col;
+        } else if (fn == "TWAP") {
+            if (peek().kind != TokKind::RParen) (void)expect_ident();
+            expect(TokKind::RParen);
+            it.func = AggFunc::Twap;
+            it.alias = "twap";
         } else if (fn == "VWAP") {
             if (peek().kind != TokKind::RParen) {
                 it.col = expect_ident();
@@ -284,10 +298,19 @@ private:
             it.func = AggFunc::Vwap;
             it.alias = "vwap";
         } else if (fn == "ROLLING_VWAP" || fn == "RVWAP") {
-            it.param_i64 = std::stoll(expect(TokKind::Number).text);
+            std::string arg = eat().text;
             expect(TokKind::RParen);
-            it.func = AggFunc::RollingVwap;
-            it.alias = "rolling_vwap_" + std::to_string(it.param_i64);
+            bool has_unit = false;
+            for (char c : arg) if (std::isalpha(static_cast<unsigned char>(c))) has_unit = true;
+            if (has_unit) {
+                it.func = AggFunc::RollingVwapTime;
+                it.param_i64 = parse_duration_ns(arg);
+                it.alias = "rolling_vwap_" + arg;
+            } else {
+                it.func = AggFunc::RollingVwap;
+                it.param_i64 = std::stoll(arg);
+                it.alias = "rolling_vwap_" + arg;
+            }
         } else if (fn == "EMA") {
             it.param_f64 = std::stod(expect(TokKind::Number).text);
             if (peek().kind == TokKind::Comma) { eat(); it.col = expect_ident(); }
@@ -339,10 +362,22 @@ private:
         while (peek().kind != TokKind::Eof) {
             if (is_kw("WHERE")) {
                 eat();
+                std::vector<Predicate> cur_and;
                 while (true) {
-                    plan.where.push_back(parse_predicate());
+                    cur_and.push_back(parse_predicate());
                     if (is_kw("AND")) { eat(); continue; }
+                    if (is_kw("OR")) {
+                        eat();
+                        plan.where_or.push_back(std::move(cur_and));
+                        cur_and.clear();
+                        continue;
+                    }
                     break;
+                }
+                if (plan.where_or.empty()) {
+                    plan.where = std::move(cur_and);
+                } else {
+                    plan.where_or.push_back(std::move(cur_and));
                 }
             } else if (is_kw("BY") || is_kw("GROUP")) {
                 if (is_kw("GROUP")) { eat(); if (!is_kw("BY")) throw std::invalid_argument("Expected BY after GROUP"); }
