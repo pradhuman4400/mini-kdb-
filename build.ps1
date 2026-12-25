@@ -47,6 +47,7 @@ $objs += Compile-Obj "src/table.cpp"           "table.o"           $Common
 $objs += Compile-Obj "src/wal.cpp"             "wal.o"             $Common
 $objs += Compile-Obj "src/hdb.cpp"             "hdb.o"             $Common
 $objs += Compile-Obj "src/lockfree_ingest.cpp" "lockfree_ingest.o" $Common
+$objs += Compile-Obj "src/feed_bridge.cpp"     "feed_bridge.o"     $Common
 $objs += Compile-Obj "src/server.cpp"          "server.o"          $Common
 $objs += Compile-Obj "src/kernels_scalar.cpp"  "kernels_scalar.o"  $ScalarFlags
 $objs += Compile-Obj "src/kernels_autovec.cpp" "kernels_autovec.o" $AutoVecFlags

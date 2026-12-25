@@ -82,9 +82,24 @@ struct QueryPlan {
     bool                     explain = false;
 };
 
+enum class ResultColKind : uint8_t {
+    String = 0,
+    Int64  = 1,
+    Double = 2,
+};
+
+struct TypedColumn {
+    std::string              name;
+    ResultColKind            kind = ResultColKind::String;
+    std::vector<std::string> str_vals;
+    std::vector<int64_t>     i64_vals;
+    std::vector<double>      f64_vals;
+};
+
 struct QueryResult {
     std::vector<std::string>              columns;
     std::vector<std::vector<std::string>> rows;
+    std::vector<TypedColumn>              typed_cols; // full IEEE-754 / int64 precision for MKIP v2 binary IPC
     std::string                           plan_text;
     uint64_t                              rows_scanned = 0;
     uint64_t                              rows_matched = 0;

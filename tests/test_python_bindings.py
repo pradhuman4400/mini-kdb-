@@ -108,24 +108,40 @@ def main():
             m = re.search(r"127\.0\.0\.1:(\d+)", banner)
             assert m, f"Unexpected IPC startup banner: {banner!r}"
             port = int(m.group(1))
-            with mkdb.Client("127.0.0.1", port, timeout=5.0) as cli:
+            with mkdb.Client("127.0.0.1", port, timeout=5.0) as cli, mkdb.Client("127.0.0.1", port, timeout=5.0) as cli2:
+                # 1. MKIP v1 JSON (display-formatted strings)
                 r1 = cli.query("SELECT count(), stddev(price), vwap() FROM trades", backend="mt")
                 assert r1["rows_matched"] == 400
                 assert r1["columns"] == ["count", "std_price", "vwap"]
-                # Query JSON returns display-formatted strings (4 decimal places for prices/VWAP).
                 assert r1["rows"][0][2] == f"{agg['vwap']:.4f}", (
-                    f"IPC vwap mismatch: {r1['rows'][0][2]} vs {agg['vwap']:.4f}"
+                    f"IPC v1 vwap mismatch: {r1['rows'][0][2]} vs {agg['vwap']:.4f}"
                 )
 
+                # 2. Second concurrent keep-alive client using MKIP v2 lossless IEEE-754 binary!
+                rb = cli2.query_binary("SELECT count(), stddev(price), vwap() FROM trades", backend="mt")
+                assert rb["rows_matched"] == 400 and rb["n_rows"] == 1
+                assert rb["columns"]["count"].dtype == np.int64 and int(rb["columns"]["count"][0]) == 400
+                assert rb["columns"]["vwap"].dtype == np.float64
+                assert_close(float(rb["columns"]["vwap"][0]), agg["vwap"], 1e-13, "IPC v2 lossless vwap")
+                assert_close(float(rb["columns"]["std_price"][0]), agg["stddev"], 1e-12, "IPC v2 lossless stddev")
+
+                # 3. Multi-row OHLCV over MKIP v2 binary columns
+                rb_bar = cli2.query_binary("SELECT ohlcv(1m) FROM trades LIMIT 5", backend="mt")
+                assert rb_bar["columns"]["bar_ts"].dtype == np.int64
+                assert rb_bar["columns"]["open"].dtype == np.float64
+                assert rb_bar["columns"]["trades"].dtype == np.int64
+                assert rb_bar["n_rows"] >= 1
+
+                # 4. Keep-alive query still works on cli1 while cli2 remained open!
                 r2 = cli.query("SELECT min(price), max(price) FROM trades", backend="avx2")
                 assert r2["rows_matched"] == 400
 
                 got_err = False
                 try:
-                    cli.query("SELECT bogus() FROM nonexistent", backend="avx2")
+                    cli.query_binary("SELECT bogus() FROM nonexistent", backend="avx2")
                 except RuntimeError:
                     got_err = True
-                assert got_err, "Expected RuntimeError for invalid IPC query"
+                assert got_err, "Expected RuntimeError for invalid IPC v2 query"
         finally:
             proc.terminate()
             try:

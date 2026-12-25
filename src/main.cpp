@@ -4,6 +4,8 @@
 #include "mkdb/platform.hpp"
 #include "mkdb/hdb.hpp"
 #include "mkdb/wal.hpp"
+#include "mkdb/lockfree_ingest.hpp"
+#include "mkdb/feed_bridge.hpp"
 #include "mkdb/server.hpp"
 #include <filesystem>
 #include <cmath>
@@ -21,7 +23,8 @@ static void print_usage() {
         << "  mkdb --generate [--data DIR] [--rows N] [--quotes M] [--syms S] [--parted]\n"
         << "  mkdb --info     [--data DIR]\n"
         << "  mkdb --exec SQL [--data DIR] [--backend scalar|autovec|avx2|avx512|mt]\n"
-        << "  mkdb --serve    [--data DIR] [--host 127.0.0.1] [--port 5000]\n"
+        << "  mkdb --serve    [--data DIR] [--host 127.0.0.1] [--port 5000] [--max-clients 16]\n"
+        << "  mkdb --replay-pcap FILE --wal WAL [--hdb DIR --date YYYY.MM.DD] [--wire itch50|simple]\n"
         << "  mkdb --hdb DIR  [--from YYYY.MM.DD] [--to YYYY.MM.DD] [--sym SYM]\n"
         << "  mkdb            [--data DIR] [--backend avx2]   (interactive REPL)\n\n"
         << "REPL commands:\n"
@@ -53,7 +56,12 @@ int main(int argc, char** argv) {
     bool do_info = false;
     bool do_serve = false;
     uint16_t serve_port = 5000;
+    size_t max_clients = 16;
     std::string serve_host = "127.0.0.1";
+    std::string replay_pcap_path;
+    std::string wal_path = "feed.wal";
+    std::string flush_date = "2026.12.25";
+    std::string wire_mode_str = "itch50";
     bool build_parted = false;
     bool scaled_price = false;
     bool build_extras = false;
@@ -69,7 +77,12 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--port" && i + 1 < argc) serve_port = static_cast<uint16_t>(std::stoul(argv[++i]));
+        else if (a == "--max-clients" && i + 1 < argc) max_clients = std::stoull(argv[++i]);
         else if (a == "--host" && i + 1 < argc) serve_host = argv[++i];
+        else if (a == "--replay-pcap" && i + 1 < argc) replay_pcap_path = argv[++i];
+        else if (a == "--wal" && i + 1 < argc) wal_path = argv[++i];
+        else if (a == "--date" && i + 1 < argc) flush_date = argv[++i];
+        else if (a == "--wire" && i + 1 < argc) wire_mode_str = argv[++i];
         else if (a == "--parted") build_parted = true;
         else if (a == "--scaled-price") scaled_price = true;
         else if (a == "--build-extras") build_extras = true;
@@ -88,6 +101,35 @@ int main(int argc, char** argv) {
 
     const auto& cpu = mkdb::detect_cpu_features();
     try {
+        if (!replay_pcap_path.empty()) {
+            mkdb::FeedWireMode mode = (wire_mode_str == "simple")
+                ? mkdb::FeedWireMode::SimpleItch : mkdb::FeedWireMode::Itch50;
+            mkdb::LockFreeIngest ingest(wal_path, false);
+            mkdb::FeedIngestBridge bridge(ingest, mode);
+            uint64_t t0 = mkdb::now_ns();
+            auto st = bridge.replay_pcap(replay_pcap_path);
+            ingest.drain();
+            auto snap = ingest.snapshot();
+            double ms = mkdb::ns_to_ms(mkdb::now_ns() - t0);
+            std::cout << "Replayed " << replay_pcap_path << " in " << ms << " ms ("
+                      << wire_mode_str << " -> MPMC ring -> WAL)\n"
+                      << "  packets=" << st.packets_rx << " msgs=" << st.msgs_decoded
+                      << " skipped=" << st.msgs_skipped << " malformed=" << st.malformed_packets
+                      << " dups=" << st.dups_skipped << " gaps=" << st.gaps_detected << "\n"
+                      << "  A/F=" << st.add_msgs << " E=" << st.exec_e_msgs << " C=" << st.exec_c_msgs
+                      << " P=" << st.trade_p_msgs << " X=" << st.cancel_x_msgs
+                      << " D=" << st.delete_d_msgs << " U=" << st.replace_u_msgs << "\n"
+                      << "  trades_ingested=" << st.trades_ingested
+                      << " unmatched_execs=" << st.unmatched_execs
+                      << " live_vwap=" << snap->vwap() << "\n";
+            if (!hdb_dir.empty()) {
+                ingest.flush_to_hdb(hdb_dir, flush_date, "trades", build_parted, scaled_price);
+                std::cout << "  flushed to HDB: " << hdb_dir << "/" << flush_date << "/trades\n";
+            }
+            ingest.stop();
+            return 0;
+        }
+
         if (!hdb_dir.empty()) {
             mkdb::Hdb hdb = mkdb::Hdb::open(hdb_dir, "trades");
             std::cout << hdb.describe() << "\n";
@@ -181,10 +223,10 @@ int main(int argc, char** argv) {
         }
 
         if (do_serve) {
-            mkdb::IpcServer srv(db, serve_host, serve_port);
+            mkdb::IpcServer srv(db, serve_host, serve_port, max_clients);
             srv.start_listen();
             std::cout << "mkdb IPC server listening on " << serve_host << ":" << srv.bound_port()
-                      << " (binary MKIP v1, tables:";
+                      << " (MKIP v1 JSON / v2 binary, max_clients=" << max_clients << ", tables:";
             for (const auto& nm : db.names()) std::cout << " " << nm;
             std::cout << ")\n" << std::flush;
             srv.serve();

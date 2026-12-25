@@ -9,6 +9,7 @@
 #include "mkdb/wal.hpp"
 #include "mkdb/hdb.hpp"
 #include "mkdb/lockfree_ingest.hpp"
+#include "mkdb/feed_bridge.hpp"
 #include "mkdb/server.hpp"
 #include <algorithm>
 #include <atomic>
@@ -925,6 +926,243 @@ static void test_real_feed_edge_cases() {
     fs::remove_all(dir);
 }
 
+static void be16_put(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+}
+static void be32_put(std::vector<uint8_t>& v, uint32_t x) {
+    for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>((x >> s) & 0xFFu));
+}
+static void be48_put(std::vector<uint8_t>& v, uint64_t x) {
+    for (int s = 40; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>((x >> s) & 0xFFu));
+}
+static void be64_put(std::vector<uint8_t>& v, uint64_t x) {
+    for (int s = 56; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>((x >> s) & 0xFFu));
+}
+static std::vector<uint8_t> mold_wrap(const char* sess10, uint64_t first_seq,
+                                      const std::vector<std::vector<uint8_t>>& msgs,
+                                      uint16_t special_count = 0) {
+    std::vector<uint8_t> p;
+    for (int i = 0; i < 10; ++i) p.push_back(static_cast<uint8_t>(sess10[i]));
+    be64_put(p, first_seq);
+    be16_put(p, msgs.empty() ? special_count : static_cast<uint16_t>(msgs.size()));
+    for (const auto& m : msgs) {
+        be16_put(p, static_cast<uint16_t>(m.size()));
+        p.insert(p.end(), m.begin(), m.end());
+    }
+    return p;
+}
+static void put_stock8(std::vector<uint8_t>& v, const char* s) {
+    size_t n = std::strlen(s);
+    for (size_t i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>(i < n ? s[i] : ' '));
+}
+
+static void test_multiclient_ipc_v2_and_udp_feed_pipeline() {
+    std::string dir = "build/test_v5";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        // ---- 1. Multi-client concurrent IpcServer + MKIP v2 lossless IEEE-754 binary ----
+        mkdb::GenConfig cfg;
+        cfg.data_dir = dir + "/data";
+        cfg.trade_rows = 10000;
+        cfg.quote_rows = 1000;
+        cfg.num_syms = 5;
+        cfg.seed = 555;
+        mkdb::generate_market_data(cfg, false);
+
+        mkdb::Database db;
+        db.mount("trades", cfg.data_dir + "/trades");
+        auto ref = mkdb::k_full_agg_col(db.table("trades").column("price").as_double(),
+                                        &db.table("trades").column("volume"),
+                                        0, db.table("trades").row_count(), mkdb::Backend::MtAvx2);
+
+        mkdb::IpcServer srv(db, "127.0.0.1", 0, 8);
+        srv.start_listen();
+        uint16_t port = srv.bound_port();
+        struct SrvGuard {
+            mkdb::IpcServer& srv;
+            std::thread th;
+            ~SrvGuard() { srv.stop(); if (th.joinable()) th.join(); }
+        } srv_guard{srv, std::thread([&]() { srv.serve(); })};
+
+        std::atomic<bool> cli_fail{false};
+        std::vector<std::thread> clients;
+        for (int c = 0; c < 4; ++c) {
+            clients.emplace_back([&, c]() {
+                try {
+                    for (int i = 0; i < 8; ++i) {
+                        uint32_t st = 99;
+                        if (((c + i) & 1) == 0) {
+                            std::string raw = mkdb::ipc_query_once(
+                                "127.0.0.1", port,
+                                "SELECT count(), vwap(), stddev(price) FROM trades",
+                                mkdb::Backend::MtAvx2, &st, mkdb::kIpcVersionBin);
+                            if (st != 0 || raw.size() < sizeof(mkdb::IpcBinResultHeader)) {
+                                cli_fail.store(true); return;
+                            }
+                            mkdb::IpcBinResultHeader hdr{};
+                            std::memcpy(&hdr, raw.data(), sizeof(hdr));
+                            if (hdr.n_cols != 3 || hdr.n_rows != 1) { cli_fail.store(true); return; }
+                            size_t off = sizeof(hdr);
+                            int64_t got_cnt = 0; double got_vwap = 0.0, got_std = 0.0;
+                            for (uint32_t col = 0; col < hdr.n_cols; ++col) {
+                                uint16_t nlen = 0; uint8_t kind = 0;
+                                std::memcpy(&nlen, raw.data() + off, 2);
+                                kind = static_cast<uint8_t>(raw[off + 2]);
+                                off += 4 + nlen;
+                                if (col == 0) {
+                                    if (kind != 1) { cli_fail.store(true); return; }
+                                    std::memcpy(&got_cnt, raw.data() + off, 8);
+                                } else if (col == 1) {
+                                    if (kind != 2) { cli_fail.store(true); return; }
+                                    std::memcpy(&got_vwap, raw.data() + off, 8);
+                                } else {
+                                    if (kind != 2) { cli_fail.store(true); return; }
+                                    std::memcpy(&got_std, raw.data() + off, 8);
+                                }
+                                off += 8;
+                            }
+                            if (got_cnt != static_cast<int64_t>(ref.count) ||
+                                std::fabs(got_vwap - ref.vwap()) > 1e-13 * std::max(1.0, ref.vwap()) ||
+                                std::fabs(got_std - ref.stddev(0)) > 1e-13 * std::max(1.0, ref.stddev(0))) {
+                                cli_fail.store(true); return;
+                            }
+                        } else {
+                            std::string js = mkdb::ipc_query_once(
+                                "127.0.0.1", port,
+                                "SELECT count(), vwap() FROM trades",
+                                mkdb::Backend::Avx2, &st, mkdb::kIpcVersionJson);
+                            if (st != 0 || js.find("\"rows_matched\":10000") == std::string::npos) {
+                                cli_fail.store(true); return;
+                            }
+                        }
+                    }
+                } catch (...) {
+                    cli_fail.store(true);
+                }
+            });
+        }
+        for (auto& th : clients) th.join();
+        srv.stop();
+        srv_guard.th.join();
+
+        CHECK(!cli_fail.load(), "concurrent multi-client IPC v1/v2 query failed");
+        CHECK(srv.queries_served() == 32, "multi-client IPC expected 32 queries served");
+        CHECK(srv.total_clients_served() == 32, "multi-client IPC expected 32 connections served");
+
+        // ---- 2. UDP MoldUDP64 / ITCH 5.0 -> FeedIngestBridge -> LockFreeIngest -> WAL -> HDB ----
+        std::vector<std::vector<uint8_t>> m1, m2;
+        auto itch_hdr = [](std::vector<uint8_t>& m, char t, uint16_t loc, uint64_t ts) {
+            m.push_back(static_cast<uint8_t>(t)); be16_put(m, loc); be16_put(m, 1); be48_put(m, ts);
+        };
+        // 'R' Stock Directory for locate 1 = AAPL
+        { std::vector<uint8_t> m; itch_hdr(m, 'R', 1, 100); put_stock8(m, "AAPL"); m.resize(39, ' '); m1.push_back(m); }
+        // 'A' Add Order ref=10 AAPL Buy 100 @ 150.2500
+        { std::vector<uint8_t> m; itch_hdr(m, 'A', 1, 200); be64_put(m, 10); m.push_back('B'); be32_put(m, 100); put_stock8(m, "AAPL"); be32_put(m, 1502500); m1.push_back(m); }
+        // 'F' Add Order w/ MPID ref=20 MSFT Sell 200 @ 400.5000
+        { std::vector<uint8_t> m; itch_hdr(m, 'F', 2, 300); be64_put(m, 20); m.push_back('S'); be32_put(m, 200); put_stock8(m, "MSFT"); be32_put(m, 4005000); m.push_back('N'); m.push_back('S'); m.push_back('D'); m.push_back('Q'); m1.push_back(m); }
+        // 'U' Replace ref=20 -> ref=21 MSFT 150 @ 401.0000
+        { std::vector<uint8_t> m; itch_hdr(m, 'U', 2, 400); be64_put(m, 20); be64_put(m, 21); be32_put(m, 150); be32_put(m, 4010000); m1.push_back(m); }
+        // 'E' Executed ref=10 shares=40 (resolves AAPL @ 150.2500 -> trade #1!)
+        { std::vector<uint8_t> m; itch_hdr(m, 'E', 1, 500); be64_put(m, 10); be32_put(m, 40); be64_put(m, 9001); m2.push_back(m); }
+        // 'C' Executed w/ Price ref=21 shares=50 printable='Y' @ 401.2500 (trade #2!)
+        { std::vector<uint8_t> m; itch_hdr(m, 'C', 2, 600); be64_put(m, 21); be32_put(m, 50); be64_put(m, 9002); m.push_back('Y'); be32_put(m, 4012500); m2.push_back(m); }
+        // 'C' non-printable ('N') should NOT emit trade
+        { std::vector<uint8_t> m; itch_hdr(m, 'C', 2, 650); be64_put(m, 21); be32_put(m, 20); be64_put(m, 9003); m.push_back('N'); be32_put(m, 4012500); m2.push_back(m); }
+        // 'X' Cancel ref=10 10 shares, 'D' Delete ref=21
+        { std::vector<uint8_t> m; itch_hdr(m, 'X', 1, 700); be64_put(m, 10); be32_put(m, 10); m2.push_back(m); }
+        { std::vector<uint8_t> m; itch_hdr(m, 'D', 2, 750); be64_put(m, 21); m2.push_back(m); }
+        // 'P' Non-Cross Trade NVDA Buy 100 @ 120.7500 (trade #3!)
+        { std::vector<uint8_t> m; itch_hdr(m, 'P', 3, 800); be64_put(m, 0); m.push_back('B'); be32_put(m, 100); put_stock8(m, "NVDA"); be32_put(m, 1207500); be64_put(m, 9004); m2.push_back(m); }
+
+        auto pkt1 = mold_wrap("ITCH50TEST", 1, m1);
+        auto pkt2 = mold_wrap("ITCH50TEST", 5, m2);
+        auto hb   = mold_wrap("ITCH50TEST", 11, {}, 0x0000u);
+        auto eos  = mold_wrap("ITCH50TEST", 11, {}, 0xFFFFu);
+
+        double expected_pv = 40.0 * 150.25 + 50.0 * 401.25 + 100.0 * 120.75;
+        double expected_vol = 40.0 + 50.0 + 100.0;
+        double expected_vwap = expected_pv / expected_vol;
+
+        // Live UDP receive path
+        std::string udp_wal = dir + "/udp.wal";
+        std::string udp_hdb = dir + "/udp_hdb";
+        {
+            mkdb::LockFreeIngest ingest(udp_wal, false);
+            mkdb::FeedIngestBridge bridge(ingest, mkdb::FeedWireMode::Itch50);
+            mkdb::UdpFeedReceiver rx(bridge, "127.0.0.1", 0);
+            rx.start();
+            uint16_t uport = rx.bound_port();
+            struct UdpGuard {
+                mkdb::UdpFeedReceiver& rx;
+                std::thread th;
+                ~UdpGuard() { rx.stop(); if (th.joinable()) th.join(); }
+            } ug{rx, std::thread([&]() { rx.run(true); })};
+
+            mkdb::udp_send_datagram("127.0.0.1", uport, pkt1.data(), pkt1.size());
+            mkdb::udp_send_datagram("127.0.0.1", uport, pkt1.data(), pkt1.size()); // dup!
+            mkdb::udp_send_datagram("127.0.0.1", uport, pkt2.data(), pkt2.size());
+            mkdb::udp_send_datagram("127.0.0.1", uport, hb.data(), hb.size());
+            mkdb::udp_send_datagram("127.0.0.1", uport, eos.data(), eos.size());
+            ug.th.join();
+            ingest.drain();
+
+            CHECK(bridge.stats().malformed_packets == 0, "UDP ITCH 5.0 malformed != 0");
+            CHECK(bridge.stats().dups_skipped == 4, "UDP ITCH 5.0 dup packet skip count");
+            CHECK(bridge.stats().heartbeats == 1 && bridge.stats().eos_seen, "UDP heartbeat/EOS");
+            CHECK(bridge.stats().trades_ingested == 3, "UDP ITCH 5.0 expected 3 ingested trades");
+            CHECK_NEAR(ingest.snapshot()->vwap(), expected_vwap, 1e-12, "UDP ITCH 5.0 live vwap");
+
+            ingest.flush_to_hdb(udp_hdb, "2026.12.25", "trades", true, false);
+            mkdb::Hdb hdb = mkdb::Hdb::open(udp_hdb, "trades");
+            CHECK(hdb.total_rows() == 3, "UDP->HDB row count=3");
+            auto hagg = hdb.aggregate("2026.12.25", "2026.12.25", "", mkdb::Backend::Avx2);
+            CHECK_NEAR(hagg.vwap(), expected_vwap, 1e-12, "UDP->HDB vwap parity");
+            ingest.stop();
+        }
+
+        // Write 802.1Q VLAN-tagged libpcap file and verify replay_pcap() parity!
+        std::string pcap_path = dir + "/capture_vlan.pcap";
+        {
+            std::ofstream pf(pcap_path, std::ios::binary);
+            auto write_le32 = [&](uint32_t x) { pf.write(reinterpret_cast<const char*>(&x), 4); };
+            auto write_le16 = [&](uint16_t x) { pf.write(reinterpret_cast<const char*>(&x), 2); };
+            write_le32(0xA1B2C3D4u); write_le16(2); write_le16(4);
+            write_le32(0); write_le32(0); write_le32(65535); write_le32(1); // Ethernet
+            for (const auto* pkt : {&pkt1, &pkt2, &eos}) {
+                std::vector<uint8_t> f(12, 0);
+                // 802.1Q VLAN tag (0x8100, VID=7) wrapping IPv4 (0x0800)
+                be16_put(f, 0x8100u); be16_put(f, 7u); be16_put(f, 0x0800u);
+                size_t ip_off = f.size();
+                f.resize(ip_off + 20, 0);
+                f[ip_off + 0] = 0x45u;
+                uint16_t ip_tot = static_cast<uint16_t>(20 + 8 + pkt->size());
+                f[ip_off + 2] = static_cast<uint8_t>(ip_tot >> 8);
+                f[ip_off + 3] = static_cast<uint8_t>(ip_tot & 0xFFu);
+                f[ip_off + 9] = 17u; // UDP
+                be16_put(f, 31001); be16_put(f, 31001);
+                be16_put(f, static_cast<uint16_t>(8 + pkt->size())); be16_put(f, 0);
+                f.insert(f.end(), pkt->begin(), pkt->end());
+                write_le32(1700000000u); write_le32(0);
+                write_le32(static_cast<uint32_t>(f.size()));
+                write_le32(static_cast<uint32_t>(f.size()));
+                pf.write(reinterpret_cast<const char*>(f.data()), static_cast<std::streamsize>(f.size()));
+            }
+        }
+        {
+            mkdb::LockFreeIngest pcap_ingest(dir + "/pcap.wal", false);
+            mkdb::FeedIngestBridge pcap_bridge(pcap_ingest, mkdb::FeedWireMode::Itch50);
+            auto st = pcap_bridge.replay_pcap(pcap_path);
+            pcap_ingest.drain();
+            CHECK(st.malformed_packets == 0 && st.trades_ingested == 3, "VLAN PCAP replay trades=3");
+            CHECK_NEAR(pcap_ingest.snapshot()->vwap(), expected_vwap, 1e-12, "VLAN PCAP vwap parity");
+            pcap_ingest.stop();
+        }
+    }
+    fs::remove_all(dir);
+}
+
 static int dump_parity_fixture(const std::string& out_dir) {
     fs::create_directories(out_dir);
     mkdb::GenConfig cfg;
@@ -1019,6 +1257,7 @@ int main(int argc, char** argv) {
     run_test("wal_recovery_and_hdb_partition_pruning", test_wal_recovery_and_hdb_partition_pruning);
     run_test("lockfree_ingest_and_ipc_server", test_lockfree_ingest_and_ipc_server);
     run_test("real_feed_edge_cases", test_real_feed_edge_cases);
+    run_test("multiclient_ipc_v2_and_udp_feed_pipeline", test_multiclient_ipc_v2_and_udp_feed_pipeline);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
 }

@@ -442,10 +442,17 @@ class Hdb:
 
 
 class Client:
-    """Zero-dependency TCP binary IPC client (MKIP v1) for `mkdb --serve`."""
+    """Zero-dependency TCP binary IPC client for `mkdb --serve`.
+
+    Supports both:
+      - `query()` (MKIP v1): compact JSON with display-formatted strings.
+      - `query_binary()` (MKIP v2): lossless IEEE-754 `float64` / `int64` binary columns
+        decoded zero-copy via `np.frombuffer`.
+    """
 
     _MAGIC = 0x50494B4D  # 'MKIP'
-    _VERSION = 1
+    _VERSION_JSON = 1
+    _VERSION_BIN = 2
 
     def __init__(self, host: str = "127.0.0.1", port: int = 5000, timeout: float = 10.0):
         self.host = host
@@ -462,16 +469,63 @@ class Client:
             buf.extend(chunk)
         return bytes(buf)
 
-    def query(self, sql: str, backend: str = "mt") -> dict:
+    def _exchange(self, version: int, sql: str, backend: str) -> tuple[int, bytes]:
         payload = sql.encode("utf-8")
-        hdr = struct.pack("<IIII", self._MAGIC, self._VERSION, _bk(backend), len(payload))
+        hdr = struct.pack("<IIII", self._MAGIC, version, _bk(backend), len(payload))
         self._sock.sendall(hdr + payload)
         status, body_len = struct.unpack("<II", self._recv_exact(8))
-        body = self._recv_exact(body_len).decode("utf-8")
+        return status, self._recv_exact(body_len)
+
+    def query(self, sql: str, backend: str = "mt") -> dict:
+        status, raw = self._exchange(self._VERSION_JSON, sql, backend)
+        body = raw.decode("utf-8")
         parsed = json.loads(body)
         if status != 0:
             raise RuntimeError(parsed.get("error", body))
         return parsed
+
+    def query_binary(self, sql: str, backend: str = "mt") -> dict:
+        """Execute query using MKIP v2 lossless binary columnar wire framing."""
+        status, raw = self._exchange(self._VERSION_BIN, sql, backend)
+        if status != 0:
+            body = raw.decode("utf-8")
+            parsed = json.loads(body)
+            raise RuntimeError(parsed.get("error", body))
+        elapsed_ns, rows_scanned, rows_matched, bk_id, n_cols, n_rows = struct.unpack_from("<QQQIII", raw, 0)
+        off = 36
+        columns: dict[str, np.ndarray | list[str]] = {}
+        col_names: list[str] = []
+        for _ in range(n_cols):
+            name_len, kind, _pad = struct.unpack_from("<HBB", raw, off)
+            off += 4
+            name = raw[off:off + name_len].decode("utf-8")
+            off += name_len
+            col_names.append(name)
+            if kind == 1:
+                nbytes = n_rows * 8
+                columns[name] = np.frombuffer(raw, dtype="<i8", count=n_rows, offset=off).copy()
+                off += nbytes
+            elif kind == 2:
+                nbytes = n_rows * 8
+                columns[name] = np.frombuffer(raw, dtype="<f8", count=n_rows, offset=off).copy()
+                off += nbytes
+            else:
+                vals: list[str] = []
+                for _ri in range(n_rows):
+                    (slen,) = struct.unpack_from("<I", raw, off)
+                    off += 4
+                    vals.append(raw[off:off + slen].decode("utf-8"))
+                    off += slen
+                columns[name] = vals
+        return {
+            "elapsed_ms": elapsed_ns / 1e6,
+            "rows_scanned": rows_scanned,
+            "rows_matched": rows_matched,
+            "backend_id": bk_id,
+            "n_rows": n_rows,
+            "column_names": col_names,
+            "columns": columns,
+        }
 
     def close(self) -> None:
         if getattr(self, "_sock", None) is not None:

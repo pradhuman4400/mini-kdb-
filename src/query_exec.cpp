@@ -30,6 +30,19 @@ std::vector<std::string> Database::names() const {
     return out;
 }
 
+static void push_typed_i64(QueryResult& r, const std::string& name, int64_t v) {
+    TypedColumn c; c.name = name; c.kind = ResultColKind::Int64; c.i64_vals.push_back(v);
+    r.typed_cols.push_back(std::move(c));
+}
+static void push_typed_f64(QueryResult& r, const std::string& name, double v) {
+    TypedColumn c; c.name = name; c.kind = ResultColKind::Double; c.f64_vals.push_back(v);
+    r.typed_cols.push_back(std::move(c));
+}
+static void push_typed_str(QueryResult& r, const std::string& name, const std::string& v) {
+    TypedColumn c; c.name = name; c.kind = ResultColKind::String; c.str_vals.push_back(v);
+    r.typed_cols.push_back(std::move(c));
+}
+
 static std::string fmt_num(double v, int prec = 4) {
     std::ostringstream oss;
     if (std::fabs(v) >= 1e12 || (std::fabs(v) > 0.0 && std::fabs(v) < 1e-4)) {
@@ -238,13 +251,29 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                              quotes.column("ask").compressed_bytes();
         if (want_rows) {
             res.columns = {"ts", "sym", "price", "bid", "ask", "mid", "spread"};
+            res.typed_cols.resize(7);
+            res.typed_cols[0] = {"ts", ResultColKind::Int64, {}, {}, {}};
+            res.typed_cols[1] = {"sym", ResultColKind::String, {}, {}, {}};
+            res.typed_cols[2] = {"price", ResultColKind::Double, {}, {}, {}};
+            res.typed_cols[3] = {"bid", ResultColKind::Double, {}, {}, {}};
+            res.typed_cols[4] = {"ask", ResultColKind::Double, {}, {}, {}};
+            res.typed_cols[5] = {"mid", ResultColKind::Double, {}, {}, {}};
+            res.typed_cols[6] = {"spread", ResultColKind::Double, {}, {}, {}};
             const auto& dict = tbl.column("sym").dict();
             for (const auto& r : sample_rows) {
                 if (!r.matched) continue;
                 double mid = 0.5 * (r.bid + r.ask);
                 double spr = r.ask - r.bid;
+                std::string sname(dict.get(r.sym_id));
+                res.typed_cols[0].i64_vals.push_back(r.ts);
+                res.typed_cols[1].str_vals.push_back(sname);
+                res.typed_cols[2].f64_vals.push_back(r.price);
+                res.typed_cols[3].f64_vals.push_back(r.bid);
+                res.typed_cols[4].f64_vals.push_back(r.ask);
+                res.typed_cols[5].f64_vals.push_back(mid);
+                res.typed_cols[6].f64_vals.push_back(spr);
                 res.rows.push_back({
-                    std::to_string(r.ts), std::string(dict.get(r.sym_id)),
+                    std::to_string(r.ts), std::move(sname),
                     fmt_num(r.price, 2), fmt_num(r.bid, 2), fmt_num(r.ask, 2),
                     fmt_num(mid, 3), fmt_num(spr, 3)
                 });
@@ -254,11 +283,21 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             for (const auto& it : plan.items) {
                 res.columns.push_back(it.alias);
                 switch (it.func) {
-                    case AggFunc::Count: out_row.push_back(std::to_string(aj.matched)); break;
-                    case AggFunc::AvgMid: out_row.push_back(fmt_num(aj.avg_mid(), 4)); break;
-                    case AggFunc::AvgSpread: out_row.push_back(fmt_num(aj.avg_spread(), 5)); break;
-                    case AggFunc::AvgEffHalf: out_row.push_back(fmt_num(aj.avg_eff_half(), 5)); break;
-                    default: out_row.push_back("N/A"); break;
+                    case AggFunc::Count:
+                        push_typed_i64(res, it.alias, static_cast<int64_t>(aj.matched));
+                        out_row.push_back(std::to_string(aj.matched)); break;
+                    case AggFunc::AvgMid:
+                        push_typed_f64(res, it.alias, aj.avg_mid());
+                        out_row.push_back(fmt_num(aj.avg_mid(), 4)); break;
+                    case AggFunc::AvgSpread:
+                        push_typed_f64(res, it.alias, aj.avg_spread());
+                        out_row.push_back(fmt_num(aj.avg_spread(), 5)); break;
+                    case AggFunc::AvgEffHalf:
+                        push_typed_f64(res, it.alias, aj.avg_eff_half());
+                        out_row.push_back(fmt_num(aj.avg_eff_half(), 5)); break;
+                    default:
+                        push_typed_str(res, it.alias, "N/A");
+                        out_row.push_back("N/A"); break;
                 }
             }
             res.rows.push_back(std::move(out_row));
@@ -316,15 +355,35 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                              tbl.column("volume").compressed_bytes() +
                              (by_sym || single_sym >= 0 ? tbl.column("sym").compressed_bytes() : 0);
         res.columns = {"bar_ts", "sym", "open", "high", "low", "close", "volume", "vwap", "trades"};
+        res.typed_cols.resize(9);
+        res.typed_cols[0] = {"bar_ts", ResultColKind::Int64, {}, {}, {}};
+        res.typed_cols[1] = {"sym", ResultColKind::String, {}, {}, {}};
+        res.typed_cols[2] = {"open", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[3] = {"high", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[4] = {"low", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[5] = {"close", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[6] = {"volume", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[7] = {"vwap", ResultColKind::Double, {}, {}, {}};
+        res.typed_cols[8] = {"trades", ResultColKind::Int64, {}, {}, {}};
         const auto& dict = tbl.column("sym").dict();
         size_t show = std::min(plan.limit, bars.size());
         for (size_t i = 0; i < show; ++i) {
             const auto& br = bars[i];
             std::string sname = (by_sym || single_sym >= 0) ? std::string(dict.get(br.sym_id)) : "ALL";
+            double vw = br.vwap();
+            res.typed_cols[0].i64_vals.push_back(br.bar_ts);
+            res.typed_cols[1].str_vals.push_back(sname);
+            res.typed_cols[2].f64_vals.push_back(br.open);
+            res.typed_cols[3].f64_vals.push_back(br.high);
+            res.typed_cols[4].f64_vals.push_back(br.low);
+            res.typed_cols[5].f64_vals.push_back(br.close);
+            res.typed_cols[6].f64_vals.push_back(br.volume);
+            res.typed_cols[7].f64_vals.push_back(vw);
+            res.typed_cols[8].i64_vals.push_back(static_cast<int64_t>(br.trades));
             res.rows.push_back({
-                std::to_string(br.bar_ts), sname,
+                std::to_string(br.bar_ts), std::move(sname),
                 fmt_num(br.open, 2), fmt_num(br.high, 2), fmt_num(br.low, 2), fmt_num(br.close, 2),
-                fmt_num(br.volume, 0), fmt_num(br.vwap(), 4), std::to_string(br.trades)
+                fmt_num(br.volume, 0), fmt_num(vw, 4), std::to_string(br.trades)
             });
         }
         res.elapsed_ns = now_ns() - t0;
@@ -342,6 +401,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             uint64_t cnt = k_filter_sym_u8_count(sc.as_u8() + start_row, range_n, static_cast<uint8_t>(single_sym), b);
             ptxt << "  Operator: Zero-Mask SIMD Symbol Count (32 syms/cycle AVX2)\n";
             res.columns = {plan.items[0].alias};
+            push_typed_i64(res, plan.items[0].alias, static_cast<int64_t>(cnt));
             res.rows.push_back({std::to_string(cnt)});
             res.rows_matched = cnt;
             res.logical_bytes = range_n * 8;
@@ -355,6 +415,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             uint64_t cnt = k_filter_count_f64(dc.as_double() + start_row, range_n, pred.op, pred.num_val, b);
             ptxt << "  Operator: Zero-Mask Branchless SIMD Filter Count\n";
             res.columns = {plan.items[0].alias};
+            push_typed_i64(res, plan.items[0].alias, static_cast<int64_t>(cnt));
             res.rows.push_back({std::to_string(cnt)});
             res.rows_matched = cnt;
             res.logical_bytes = range_n * 8;
@@ -377,6 +438,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                                                static_cast<uint8_t>(single_sym), b);
         ptxt << "  Operator: Zero-Mask Fused sym=='" << plan.where[0].str_val << "' + VWAP\n";
         res.columns = {plan.items[0].alias};
+        push_typed_f64(res, plan.items[0].alias, vw.vwap());
         res.rows.push_back({fmt_num(vw.vwap(), 4)});
         res.rows_matched = vw.count;
         res.logical_bytes = range_n * (8 + 8 + 8);
@@ -444,14 +506,30 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
         for (const auto& it : plan.items) {
             res.columns.push_back(it.alias);
             switch (it.func) {
-                case AggFunc::Count:  row_out.push_back(std::to_string(fa.count)); break;
-                case AggFunc::Sum:    row_out.push_back(fmt_num(fa.sum, 2)); break;
-                case AggFunc::Min:    row_out.push_back(fmt_num(fa.min_v, 4)); break;
-                case AggFunc::Max:    row_out.push_back(fmt_num(fa.max_v, 4)); break;
-                case AggFunc::Avg:    row_out.push_back(fmt_num(fa.mean(), 4)); break;
-                case AggFunc::Stddev: row_out.push_back(fmt_num(fa.stddev(0), 4)); break;
-                case AggFunc::Vwap:   row_out.push_back(fmt_num(fa.vwap(), 4)); break;
-                default: row_out.push_back("0"); break;
+                case AggFunc::Count:
+                    push_typed_i64(res, it.alias, static_cast<int64_t>(fa.count));
+                    row_out.push_back(std::to_string(fa.count)); break;
+                case AggFunc::Sum:
+                    push_typed_f64(res, it.alias, fa.sum);
+                    row_out.push_back(fmt_num(fa.sum, 2)); break;
+                case AggFunc::Min:
+                    push_typed_f64(res, it.alias, fa.min_v);
+                    row_out.push_back(fmt_num(fa.min_v, 4)); break;
+                case AggFunc::Max:
+                    push_typed_f64(res, it.alias, fa.max_v);
+                    row_out.push_back(fmt_num(fa.max_v, 4)); break;
+                case AggFunc::Avg:
+                    push_typed_f64(res, it.alias, fa.mean());
+                    row_out.push_back(fmt_num(fa.mean(), 4)); break;
+                case AggFunc::Stddev:
+                    push_typed_f64(res, it.alias, fa.stddev(0));
+                    row_out.push_back(fmt_num(fa.stddev(0), 4)); break;
+                case AggFunc::Vwap:
+                    push_typed_f64(res, it.alias, fa.vwap());
+                    row_out.push_back(fmt_num(fa.vwap(), 4)); break;
+                default:
+                    push_typed_i64(res, it.alias, 0);
+                    row_out.push_back("0"); break;
             }
         }
         res.rows.push_back(std::move(row_out));
@@ -467,15 +545,18 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
     for (const auto& it : plan.items) {
         res.columns.push_back(it.alias);
         if (range_n == 0 || matched == 0) {
+            push_typed_i64(res, it.alias, 0);
             row_out.push_back("0");
             continue;
         }
         if (it.func == AggFunc::Count) {
+            push_typed_i64(res, it.alias, static_cast<int64_t>(matched));
             row_out.push_back(std::to_string(matched));
         } else if (it.func == AggFunc::Twap) {
             TwapResult tw = k_twap(tbl, start_row, end_row, b);
             res.logical_bytes += range_n * 16;
             res.physical_bytes += range_n * 8 + (range_n * tbl.column("ts").compressed_bytes()) / std::max<uint64_t>(1, n);
+            push_typed_f64(res, it.alias, tw.twap());
             row_out.push_back(fmt_num(tw.twap(), 4));
         } else if (it.func == AggFunc::RollingVwapTime) {
             RollingDigest rd = k_rolling_vwap_time_ns(tbl, it.param_i64, start_row, end_row,
@@ -483,6 +564,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             res.logical_bytes += range_n * 24;
             res.physical_bytes += range_n * 8 +
                 (range_n * (tbl.column("ts").compressed_bytes() + tbl.column("volume").compressed_bytes())) / std::max<uint64_t>(1, n);
+            push_typed_f64(res, it.alias, rd.last);
             row_out.push_back("last=" + fmt_num(rd.last, 4) + " min=" + fmt_num(rd.min_v, 4) + " max=" + fmt_num(rd.max_v, 4));
         } else if (it.func == AggFunc::Vwap) {
             const Column& pc = tbl.column("price");
@@ -525,6 +607,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                 res.logical_bytes += range_n * 16;
                 res.physical_bytes += range_n * 8 + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
             }
+            push_typed_f64(res, it.alias, vw.vwap());
             row_out.push_back(fmt_num(vw.vwap(), 4));
         } else if (it.func == AggFunc::RollingVwap) {
             const Column& pc = tbl.column("price");
@@ -558,6 +641,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             }
             res.logical_bytes += range_n * 16;
             res.physical_bytes += range_n * 8 + (range_n * vc.compressed_bytes()) / std::max<uint64_t>(1, n);
+            push_typed_f64(res, it.alias, rd.last);
             row_out.push_back("last=" + fmt_num(rd.last, 4) + " min=" + fmt_num(rd.min_v, 4) + " max=" + fmt_num(rd.max_v, 4));
         } else if (it.func == AggFunc::Ema) {
             const Column& pc = tbl.column(it.col);
@@ -574,6 +658,7 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
             }
             res.logical_bytes += range_n * 8;
             res.physical_bytes += range_n * 8;
+            push_typed_f64(res, it.alias, ed.last);
             row_out.push_back("last=" + fmt_num(ed.last, 4) + " min=" + fmt_num(ed.min_v, 4) + " max=" + fmt_num(ed.max_v, 4));
         } else {
             const Column& col = tbl.column(it.col);
@@ -583,16 +668,17 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                     : avx2_k::scan_stats_scaled_col(col, col.scale(), start_row, range_n);
                 res.logical_bytes += range_n * 8;
                 res.physical_bytes += (range_n * col.compressed_bytes()) / std::max<uint64_t>(1, n);
-                if (it.func == AggFunc::Sum) row_out.push_back(fmt_num(st.sum, 2));
-                else if (it.func == AggFunc::Min) row_out.push_back(fmt_num(st.min_v, 4));
-                else if (it.func == AggFunc::Max) row_out.push_back(fmt_num(st.max_v, 4));
-                else if (it.func == AggFunc::Avg) row_out.push_back(fmt_num(st.mean(), 4));
-                else row_out.push_back("N/A");
+                if (it.func == AggFunc::Sum) { push_typed_f64(res, it.alias, st.sum); row_out.push_back(fmt_num(st.sum, 2)); }
+                else if (it.func == AggFunc::Min) { push_typed_f64(res, it.alias, st.min_v); row_out.push_back(fmt_num(st.min_v, 4)); }
+                else if (it.func == AggFunc::Max) { push_typed_f64(res, it.alias, st.max_v); row_out.push_back(fmt_num(st.max_v, 4)); }
+                else if (it.func == AggFunc::Avg) { push_typed_f64(res, it.alias, st.mean()); row_out.push_back(fmt_num(st.mean(), 4)); }
+                else { push_typed_str(res, it.alias, "N/A"); row_out.push_back("N/A"); }
             } else if (col.dtype() == DType::Double) {
                 if (it.func == AggFunc::Stddev && !use_mask) {
                     FullAggResult fa = k_full_agg_col(col.as_double(), nullptr, start_row, range_n, b);
                     res.logical_bytes += range_n * 8;
                     res.physical_bytes += range_n * 8;
+                    push_typed_f64(res, it.alias, fa.stddev(0));
                     row_out.push_back(fmt_num(fa.stddev(0), 4));
                 } else {
                     AggResult st;
@@ -621,19 +707,19 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
                     }
                     res.logical_bytes += range_n * 8;
                     res.physical_bytes += range_n * 8;
-                    if (it.func == AggFunc::Sum) row_out.push_back(fmt_num(st.sum, 2));
-                    else if (it.func == AggFunc::Min) row_out.push_back(fmt_num(st.min_v, 4));
-                    else if (it.func == AggFunc::Max) row_out.push_back(fmt_num(st.max_v, 4));
-                    else if (it.func == AggFunc::Avg) row_out.push_back(fmt_num(st.mean(), 4));
+                    if (it.func == AggFunc::Sum) { push_typed_f64(res, it.alias, st.sum); row_out.push_back(fmt_num(st.sum, 2)); }
+                    else if (it.func == AggFunc::Min) { push_typed_f64(res, it.alias, st.min_v); row_out.push_back(fmt_num(st.min_v, 4)); }
+                    else if (it.func == AggFunc::Max) { push_typed_f64(res, it.alias, st.max_v); row_out.push_back(fmt_num(st.max_v, 4)); }
+                    else if (it.func == AggFunc::Avg) { push_typed_f64(res, it.alias, st.mean()); row_out.push_back(fmt_num(st.mean(), 4)); }
                 }
             } else {
                 IntAggResult st = k_scan_stats_i64_col(col, start_row, range_n, b);
                 res.logical_bytes += range_n * 8;
                 res.physical_bytes += (range_n * col.compressed_bytes()) / std::max<uint64_t>(1, n);
-                if (it.func == AggFunc::Sum) row_out.push_back(fmt_num(st.sum, 0));
-                else if (it.func == AggFunc::Min) row_out.push_back(std::to_string(st.min_v));
-                else if (it.func == AggFunc::Max) row_out.push_back(std::to_string(st.max_v));
-                else if (it.func == AggFunc::Avg) row_out.push_back(fmt_num(st.mean(), 2));
+                if (it.func == AggFunc::Sum) { push_typed_f64(res, it.alias, st.sum); row_out.push_back(fmt_num(st.sum, 0)); }
+                else if (it.func == AggFunc::Min) { push_typed_i64(res, it.alias, st.min_v); row_out.push_back(std::to_string(st.min_v)); }
+                else if (it.func == AggFunc::Max) { push_typed_i64(res, it.alias, st.max_v); row_out.push_back(std::to_string(st.max_v)); }
+                else if (it.func == AggFunc::Avg) { push_typed_f64(res, it.alias, st.mean()); row_out.push_back(fmt_num(st.mean(), 2)); }
             }
         }
     }

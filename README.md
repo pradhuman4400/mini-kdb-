@@ -19,13 +19,17 @@ A zero-dependency C++17 columnar tick database modeled after kdb+ and ClickHouse
 - **Lock-Free Multi-Producer Ingestion (`LockFreeIngest`)**:
   - Integrates a C++17 port of the bounded Vyukov MPMC ring buffer from [Lock-free-ring-buffer](https://github.com/pradhuman4400/Lock-free-ring-buffer) (`include/mkdb/mpmc_ring_buffer.hpp`): strict `acquire`/`release`/`relaxed` memory ordering (zero `seq_cst`) and 64-byte cache-line-isolated cells to eliminate false sharing.
   - Dedicated committer thread drains batches into `RdbTable`/WAL and publishes immutable `std::shared_ptr<const LiveSnapshot>` updates via atomic load/store, so concurrent readers inspect live VWAP/min/max/count with zero writer stalls.
-- **TCP Binary IPC Server & Python `Client`**:
-  - Zero-dependency cross-platform WinSock2/POSIX TCP server (`mkdb --serve --host 127.0.0.1 --port 5000`) speaking the `MKIP` v1 binary framing protocol (16B request header + SQL → 8B response header + JSON body, keep-alive, `TCP_NODELAY`), paired with `mkdb.Client` in Python and `ipc_query_once()` in C++.
+- **UDP / ITCH 5.0 / PCAP Feed-Handler Bridge (`FeedIngestBridge`)**:
+  - Self-contained C++17 wire-compatible bridge for [udp-binary-feed-handler](https://github.com/pradhuman4400/udp-binary-feed-handler) (`a3331f0`): MoldUDP64 20B framing (heartbeats, EOS, dedup, gap detection), both **official NASDAQ TotalView-ITCH 5.0** (48-bit BE timestamps, all 23 message types, `'F'` w/ MPID, `'C'` w/ Price, `'D'` Delete) and simplified ITCH wire (`'S'/'A'/'X'/'U'/'E'/'P'`), plus zero-dependency libpcap parsing (LE/BE, Ethernet II + up to two 802.1Q/QinQ VLAN tags + IPv4 + UDP).
+  - Active-order tracker resolves `'E'` Order Executed messages (which carry no symbol/price on the wire) before pushing into `LockFreeIngest` (`MPMC ring → WAL → SIMD HDB`). Verified byte-for-byte against `udp-binary-feed-handler`'s `sample.pcap` (**2,001** frames, **20,003** msgs: `A/F=8470 E=1399 C=1186 P=964 X=2743 D=2827 U=2411`, `malformed=0`, `unmatched_execs=0`, **3,549** trades ingested in **10.81 ms**, `vwap=184.024`, queried from parted HDB in **0.039 ms**).
+- **Multi-Client TCP Binary IPC Server & Python `Client` (`MKIP` v1 & v2)**:
+  - Zero-dependency cross-platform WinSock2/POSIX TCP server (`mkdb --serve --host 127.0.0.1 --port 5000 --max-clients 16`) serving concurrent keep-alive connections (per-client worker thread, `shutdown()`-based race-free stop, `TCP_NODELAY`).
+  - Supports **both** `MKIP` v1 JSON (`client.query()`) and **`MKIP` v2 lossless binary columnar wire framing** (`client.query_binary()` — raw little-endian IEEE-754 `float64` / `int64` arrays decoded via `np.frombuffer` with zero decimal rounding).
 - **Zero-Copy C ABI, Python & Arrow C Data Interface**:
   - `mkdb_c.dll` / `libmkdb_c.so` exposes zero-copy read-only NumPy views (`tbl.column_numpy("price")`), official Apache Arrow C Data Interface structs (`ArrowSchema` + `ArrowArray`, zero compile-time dependency on `libarrow`), vectorized analytics, SQL/DSL JSON queries, `Rdb`, and `Hdb`.
 - **Feed Edge-Case Tests, Linux CI & Sanitizers**:
-  - `mkdb_tests` covers 8 suites including real-world feed quirks (timestamp ties, trading halts skipping empty OHLCV bars, single-tick symbols, symbols absent from quotes, `tolerance_ns = 0` exact matches, and negative-delta out-of-order timestamps in `DELTA_FOR_BP`).
-  - GitHub Actions runs **GCC + Clang** builds, **ASan + UBSan** leak/UB checks, **TSan** race detection (covering `LockFreeIngest`, `ThreadPool`, and `IpcServer`), **AVX-512 compile check**, **scalar TU disassembly guard**, C++ unit/integration tests, Pandas parity, and Python bindings + IPC `Client` tests on every push.
+  - `mkdb_tests` covers **9 suites** including real-world feed quirks (timestamp ties, trading halts skipping empty OHLCV bars, single-tick symbols, symbols absent from quotes, `tolerance_ns = 0`, negative-delta out-of-order `DELTA_FOR_BP`), concurrent multi-client `MKIP` v1/v2 IPC, and end-to-end live UDP & 802.1Q VLAN PCAP → `LockFreeIngest` → HDB.
+  - GitHub Actions runs **GCC + Clang** builds, **ASan + UBSan** leak/UB checks, **TSan** race detection (covering `LockFreeIngest`, `ThreadPool`, multi-client `IpcServer`, and `UdpFeedReceiver`), **AVX-512 compile check**, **scalar TU disassembly guard**, C++ unit/integration tests, Pandas parity, and Python bindings + multi-client IPC `Client` tests on every push.
 
 ## Peer Engine Benchmark (100M Rows)
 
@@ -86,8 +90,11 @@ make tsan && TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 ./bin/mkdb_tes
 .\bin\mkdb.exe --data data --backend avx2 --exec "SELECT rolling_vwap(5s) FROM trades WHERE sym = 'AAPL'"
 .\bin\mkdb.exe --hdb my_hdb --from 2026.12.24 --to 2026.12.25 --sym AAPL --backend mt
 
-# Start TCP binary IPC server (MKIP v1)
-.\bin\mkdb.exe --serve --data data --host 127.0.0.1 --port 5000
+# Start multi-client TCP binary IPC server (MKIP v1 JSON / v2 lossless binary)
+.\bin\mkdb.exe --serve --data data --host 127.0.0.1 --port 5000 --max-clients 16
+
+# Replay real NASDAQ ITCH 5.0 / MoldUDP64 PCAP capture -> MPMC ring -> WAL -> parted HDB
+.\bin\mkdb.exe --replay-pcap path\to\sample.pcap --wal feed.wal --hdb feed_hdb --date 2026.12.25 --parted
 
 # Benchmarks
 python bench\run_benchmarks.py --iters 5 --py-iters 3   # Scalar/AutoVec/AVX2/MT + codecs + NumPy/Pandas
@@ -120,16 +127,17 @@ with mkdb.Table.open("data/trades") as tbl:
     print(tbl.full_agg(with_vol=True, backend="mt"))
     print(tbl.vwap("AAPL", backend="mt"))
 
-# 4. Persistent keep-alive TCP binary IPC query (`mkdb --serve --port 5000`)
+# 4. Persistent keep-alive TCP binary IPC query (MKIP v1 JSON + v2 lossless binary)
 with mkdb.Client("127.0.0.1", 5000) as client:
-    print(client.query("SELECT count(), vwap() FROM trades", backend="mt"))
+    print(client.query("SELECT count(), vwap() FROM trades", backend="mt"))          # v1 JSON
+    print(client.query_binary("SELECT count(), vwap() FROM trades", backend="mt"))   # v2 raw float64/int64 NumPy arrays
 ```
 
 ## Scope & Current Limitations
 
 - **Specialized tick engine, not a general-purpose SQL engine**: supports domain-specific tick analytics (`aj`, `ohlcv`, `rolling_vwap`, `ema`, `twap`, `vwap`, fused aggregates, simple `WHERE` predicates with `AND`/`OR`/`IN`/`BETWEEN`). General relational joins, arbitrary SQL expressions, nulls, and variable-length strings are intentionally out of scope.
-- **IPC concurrency**: `IpcServer` currently handles clients sequentially in its accept loop (one keep-alive connection at a time) for simplicity and race-free querying; concurrent client multiplexing is future work.
-- **Synthetic market data**: includes a deterministic generator and real-world feed edge-case unit tests, not a live exchange PCAP/ITCH feed handler.
+- **Feed-handler transport scope**: `FeedIngestBridge` + `UdpFeedReceiver` provides wire-level MoldUDP64/ITCH 5.0/PCAP compatibility (dedup, gap detection, heartbeats, EOS), while full A/B multicast arbitration and TCP SoupBinTCP gap-fill recovery remain in [udp-binary-feed-handler](https://github.com/pradhuman4400/udp-binary-feed-handler).
+- **Single-node engine**: no replication, auth/TLS, or unified query spanning unflushed live RDB rows and historical HDB partitions in a single SQL statement.
 
 ## License
 
