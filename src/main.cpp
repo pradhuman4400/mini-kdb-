@@ -2,6 +2,8 @@
 #include "mkdb/generator.hpp"
 #include "mkdb/query.hpp"
 #include "mkdb/platform.hpp"
+#include "mkdb/hdb.hpp"
+#include "mkdb/wal.hpp"
 #include <filesystem>
 #include <cmath>
 #include <cstring>
@@ -41,6 +43,8 @@ static void mount_all(mkdb::Database& db, const std::string& data_dir) {
 
 int main(int argc, char** argv) {
     std::string data_dir = "data";
+    std::string hdb_dir;
+    std::string date_from, date_to, sym_opt;
     std::string exec_sql;
     bool do_gen = false;
     bool do_info = false;
@@ -60,6 +64,10 @@ int main(int argc, char** argv) {
         else if (a == "--parted") build_parted = true;
         else if (a == "--scaled-price") scaled_price = true;
         else if (a == "--build-extras") build_extras = true;
+        else if (a == "--hdb" && i + 1 < argc) hdb_dir = argv[++i];
+        else if (a == "--from" && i + 1 < argc) date_from = argv[++i];
+        else if (a == "--to" && i + 1 < argc) date_to = argv[++i];
+        else if (a == "--sym" && i + 1 < argc) sym_opt = argv[++i];
         else if (a == "--data" && i + 1 < argc) data_dir = argv[++i];
         else if (a == "--rows" && i + 1 < argc) rows = std::stoull(argv[++i]);
         else if (a == "--quotes" && i + 1 < argc) quotes = std::stoull(argv[++i]);
@@ -71,6 +79,21 @@ int main(int argc, char** argv) {
 
     const auto& cpu = mkdb::detect_cpu_features();
     try {
+        if (!hdb_dir.empty()) {
+            mkdb::Hdb hdb = mkdb::Hdb::open(hdb_dir, "trades");
+            std::cout << hdb.describe() << "\n";
+            size_t sc = 0, pr = 0;
+            uint64_t t0 = mkdb::now_ns();
+            auto agg = hdb.aggregate(date_from, date_to, sym_opt, backend, &sc, &pr);
+            double ms = mkdb::ns_to_ms(mkdb::now_ns() - t0);
+            std::cout << "Query [" << mkdb::backend_name(backend) << "] " << ms << " ms | "
+                      << "partitions scanned=" << sc << " pruned=" << pr
+                      << " | rows=" << agg.count << " vwap=" << agg.vwap()
+                      << " min=" << agg.min_v << " max=" << agg.max_v
+                      << " mean=" << agg.mean() << " std=" << agg.stddev(0) << "\n";
+            return 0;
+        }
+
         if (build_extras) {
             std::string trades_dir = (fs::path(data_dir) / "trades").string();
             if (build_parted) {

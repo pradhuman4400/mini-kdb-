@@ -27,6 +27,7 @@ public:
 
     // Execute task(tid, num_threads) across `num_tasks` workers (runs inline if num_tasks <= 1).
     void parallel_run(int num_tasks, const std::function<void(int, int)>& task);
+    void shutdown(); // explicit clean join (avoids Windows DLL_PROCESS_DETACH loader-lock deadlock)
 
 private:
     void worker_loop(int tid);

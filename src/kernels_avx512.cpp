@@ -35,37 +35,39 @@ AggResult scan_stats_f64(const double* data, size_t n) {
     return {sum, minv, maxv, n};
 }
 
-uint64_t filter_count_f64(const double* data, size_t n, CmpOp op, double val) {
+template <int Imm>
+static inline uint64_t filter_count_f64_avx512(const double* data, size_t n, double val) {
     const __m512d thr = _mm512_set1_pd(val);
     uint64_t cnt = 0;
     size_t i = 0;
-    int imm = _CMP_GT_OQ;
-    switch (op) {
-        case CmpOp::Eq: imm = _CMP_EQ_OQ; break;
-        case CmpOp::Ne: imm = _CMP_NEQ_UQ; break;
-        case CmpOp::Lt: imm = _CMP_LT_OQ; break;
-        case CmpOp::Le: imm = _CMP_LE_OQ; break;
-        case CmpOp::Gt: imm = _CMP_GT_OQ; break;
-        case CmpOp::Ge: imm = _CMP_GE_OQ; break;
-    }
     for (; i + 8 <= n; i += 8) {
-        __mmask8 m = _mm512_cmp_pd_mask(_mm512_loadu_pd(data + i), thr, imm);
+        __mmask8 m = _mm512_cmp_pd_mask(_mm512_loadu_pd(data + i), thr, Imm);
         cnt += static_cast<uint64_t>(__builtin_popcount(m));
     }
     for (; i < n; ++i) {
         double v = data[i];
         bool ok = false;
-        switch (op) {
-            case CmpOp::Eq: ok = v == val; break;
-            case CmpOp::Ne: ok = v != val; break;
-            case CmpOp::Lt: ok = v <  val; break;
-            case CmpOp::Le: ok = v <= val; break;
-            case CmpOp::Gt: ok = v >  val; break;
-            case CmpOp::Ge: ok = v >= val; break;
-        }
+        if constexpr (Imm == _CMP_EQ_OQ)  ok = (v == val);
+        if constexpr (Imm == _CMP_NEQ_UQ) ok = (v != val);
+        if constexpr (Imm == _CMP_LT_OQ)  ok = (v <  val);
+        if constexpr (Imm == _CMP_LE_OQ)  ok = (v <= val);
+        if constexpr (Imm == _CMP_GT_OQ)  ok = (v >  val);
+        if constexpr (Imm == _CMP_GE_OQ)  ok = (v >= val);
         cnt += ok ? 1 : 0;
     }
     return cnt;
+}
+
+uint64_t filter_count_f64(const double* data, size_t n, CmpOp op, double val) {
+    switch (op) {
+        case CmpOp::Eq: return filter_count_f64_avx512<_CMP_EQ_OQ>(data, n, val);
+        case CmpOp::Ne: return filter_count_f64_avx512<_CMP_NEQ_UQ>(data, n, val);
+        case CmpOp::Lt: return filter_count_f64_avx512<_CMP_LT_OQ>(data, n, val);
+        case CmpOp::Le: return filter_count_f64_avx512<_CMP_LE_OQ>(data, n, val);
+        case CmpOp::Gt: return filter_count_f64_avx512<_CMP_GT_OQ>(data, n, val);
+        case CmpOp::Ge: return filter_count_f64_avx512<_CMP_GE_OQ>(data, n, val);
+    }
+    return 0;
 }
 
 VwapResult vwap_f64_i64(const double* price, const int64_t* vol, size_t n) {

@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-build-and-test:
+    name: Linux (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ g++, clang++ ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test deps
+        run: python -m pip install --upgrade pip numpy pandas pytest
+
+      - name: Build CLI, bench, tests, and shared C ABI library
+        run: make -j$(nproc) CXX=${{ matrix.compiler }} all lib
+
+      - name: Verify AVX-512 kernel compiles cleanly
+        run: make CXX=${{ matrix.compiler }} avx512-check
+
+      - name: Verify scalar TU contains no vector instructions
+        run: |
+          COUNT=$(objdump -d build/kernels_scalar.o | grep -E "ymm|vfmadd|vpcmpeqb" | wc -l || true)
+          echo "Scalar TU vector insn count: $COUNT"
+          test "$COUNT" -eq 0
+
+      - name: Run C++ unit & integration tests (POSIX mmap, WAL, HDB, SIMD)
+        run: ./bin/mkdb_tests
+
+      - name: Run Pandas/NumPy differential parity tests
+        run: python tests/test_pandas_parity.py
+
+      - name: Run Python zero-copy ctypes bindings tests
+        run: python tests/test_python_bindings.py
+
+  linux-sanitizers:
+    name: Linux ASan + UBSan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run tests under ASan + UBSan
+        run: |
+          make -j$(nproc) clean
+          make -j$(nproc) CXX=g++ asan
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./bin/mkdb_tests_asan

@@ -6,6 +6,8 @@
 #include "mkdb/platform.hpp"
 #include "mkdb/query.hpp"
 #include "mkdb/table.hpp"
+#include "mkdb/wal.hpp"
+#include "mkdb/hdb.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -568,6 +570,79 @@ static void test_parallel_quant_features_and_dec64() {
     fs::remove_all(dir);
 }
 
+static void test_wal_recovery_and_hdb_partition_pruning() {
+    std::string dir = "build/test_hdb";
+    if (fs::exists(dir)) fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::string wal_path = dir + "/trades.wal";
+    std::string hdb_root = dir + "/hdb";
+    {
+        // 1. Insert Day 1 ticks via WAL-backed RDB
+        mkdb::RdbTable rdb(wal_path, false);
+        int64_t t0 = 1798100000000000000LL;
+        for (int i = 0; i < 200; ++i) {
+            const char* sym = (i % 3 == 0) ? "AAPL" : ((i % 3 == 1) ? "MSFT" : "NVDA");
+            rdb.insert(t0 + i * 1000000LL, sym, 100.0 + i * 0.25, 100 + (i % 5) * 10, i & 1);
+        }
+        rdb.sync();
+        CHECK(rdb.row_count() == 200, "rdb row count before simulated crash");
+
+        // 2. Simulate a torn/corrupted tail record appended to the WAL
+        {
+            FILE* fp = std::fopen(wal_path.c_str(), "ab");
+            uint8_t garbage[19] = {0x4D, 0x57, 0x4C, 0x52, 0xFF, 0x00, 0x00, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+            std::fwrite(garbage, 1, sizeof(garbage), fp);
+            std::fclose(fp);
+        }
+
+        // 3. Reopen with recovery -> must recover all 200 valid ticks and ignore corrupt tail!
+        mkdb::RdbTable recovered(wal_path, true);
+        CHECK(recovered.recovery_stats().records_recovered == 200, "WAL recovered exact 200 rows");
+        CHECK(recovered.recovery_stats().truncated_tail == true, "WAL detected corrupted tail");
+        double rdb_vwap = recovered.vwap().vwap();
+        double rdb_aapl_vwap = recovered.vwap("AAPL").vwap();
+
+        // Flush Day 1 (2026.12.24) as parted `p#`
+        recovered.flush_to_hdb(hdb_root, "2026.12.24", "trades", true, false, true);
+        CHECK(recovered.row_count() == 0, "RDB cleared after flush");
+
+        // 4. Insert Day 2 (2026.12.25) and flush as parted + Decimal64!
+        int64_t t1 = t0 + 86400000000000LL;
+        for (int i = 0; i < 300; ++i) {
+            const char* sym = (i % 2 == 0) ? "AAPL" : "GOOGL";
+            recovered.insert(t1 + i * 1000000LL, sym, 200.0 + i * 0.1, 200, i & 1);
+        }
+        double day2_vwap = recovered.vwap().vwap();
+        recovered.flush_to_hdb(hdb_root, "2026.12.25", "trades", true, true, true);
+
+        // 5. Open multi-day HDB & verify partition pruning + cross-day agg + OHLCV!
+        mkdb::Hdb hdb = mkdb::Hdb::open(hdb_root, "trades");
+        CHECK(hdb.partition_count() == 2, "HDB discovered 2 date partitions");
+        CHECK(hdb.total_rows() == 500, "HDB total rows = 500");
+
+        size_t sc = 0, pr = 0;
+        auto d1 = hdb.aggregate("2026.12.24", "2026.12.24", "", mkdb::Backend::MtAvx2, &sc, &pr);
+        CHECK(sc == 1 && pr == 1, "HDB pruned Day 2");
+        CHECK_NEAR(d1.vwap(), rdb_vwap, 1e-12, "HDB Day 1 vwap matches RDB");
+
+        auto d1_aapl = hdb.aggregate("2026.12.24", "2026.12.24", "AAPL", mkdb::Backend::MtAvx2);
+        CHECK_NEAR(d1_aapl.vwap(), rdb_aapl_vwap, 1e-12, "HDB Day 1 parted AAPL vwap");
+
+        auto d2 = hdb.aggregate("2026.12.25", "2026.12.25", "", mkdb::Backend::MtAvx2, &sc, &pr);
+        CHECK(sc == 1 && pr == 1, "HDB pruned Day 1");
+        CHECK_NEAR(d2.vwap(), day2_vwap, 1e-12, "HDB Day 2 Decimal64 vwap matches RDB");
+
+        auto both = hdb.aggregate("", "", "", mkdb::Backend::MtAvx2, &sc, &pr);
+        CHECK(sc == 2 && pr == 0 && both.count == 500, "HDB cross-day agg count=500");
+        double expected_both_vwap = (d1.pv_sum + d2.pv_sum) / (d1.vol_sum + d2.vol_sum);
+        CHECK_NEAR(both.vwap(), expected_both_vwap, 1e-12, "HDB cross-day vwap");
+
+        auto bars = hdb.ohlcv(1000000000LL, "2026.12.24", "2026.12.25", "AAPL", mkdb::Backend::Avx2);
+        CHECK(!bars.empty(), "HDB cross-day OHLCV bars non-empty");
+    }
+    fs::remove_all(dir);
+}
+
 static int dump_parity_fixture(const std::string& out_dir) {
     fs::create_directories(out_dir);
     mkdb::GenConfig cfg;
@@ -659,6 +734,7 @@ int main(int argc, char** argv) {
     run_test("rolling_vwap_and_ema_affine_scan", test_rolling_vwap_and_ema);
     run_test("end_to_end_tables_aj_ohlcv_parted_dsl", test_end_to_end_tables_aj_ohlcv_parted_and_dsl);
     run_test("parallel_quant_features_and_dec64", test_parallel_quant_features_and_dec64);
+    run_test("wal_recovery_and_hdb_partition_pruning", test_wal_recovery_and_hdb_partition_pruning);
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
 }

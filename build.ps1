@@ -44,6 +44,8 @@ $objs += Compile-Obj "src/codec_scalar.cpp"    "codec_scalar.o"    $ScalarFlags
 $objs += Compile-Obj "src/codec_avx2.cpp"      "codec_avx2.o"      $Avx2Flags
 $objs += Compile-Obj "src/column.cpp"          "column.o"          $Common
 $objs += Compile-Obj "src/table.cpp"           "table.o"           $Common
+$objs += Compile-Obj "src/wal.cpp"             "wal.o"             $Common
+$objs += Compile-Obj "src/hdb.cpp"             "hdb.o"             $Common
 $objs += Compile-Obj "src/kernels_scalar.cpp"  "kernels_scalar.o"  $ScalarFlags
 $objs += Compile-Obj "src/kernels_autovec.cpp" "kernels_autovec.o" $AutoVecFlags
 $objs += Compile-Obj "src/kernels_avx2.cpp"    "kernels_avx2.o"    $Avx2Flags
@@ -52,6 +54,7 @@ $objs += Compile-Obj "src/kernels_mt.cpp"      "kernels_mt.o"      $Common
 $objs += Compile-Obj "src/generator.cpp"       "generator.o"       $Common
 $objs += Compile-Obj "src/query_parser.cpp"    "query_parser.o"    $Common
 $objs += Compile-Obj "src/query_exec.cpp"      "query_exec.o"      $Common
+$cApiObj = Compile-Obj "src/c_api.cpp"         "c_api.o"           $Common
 
 $mainObj  = Compile-Obj "src/main.cpp"        "main.o"       $Common
 $benchObj = Compile-Obj "src/bench_main.cpp"  "bench_main.o" $Common
@@ -70,6 +73,11 @@ if ($LASTEXITCODE -ne 0) { throw "Failed linking mkdb_bench.exe" }
 Write-Host "  [LINK] bin/mkdb_tests.exe"
 & $Gxx @objs $testObj @LinkFlags -o (Join-Path $BinDir "mkdb_tests.exe")
 if ($LASTEXITCODE -ne 0) { throw "Failed linking mkdb_tests.exe" }
+
+Write-Host "  [LINK] bin/mkdb_c.dll"
+$DllLinkFlags = @("-O3", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic", "-pthread")
+& $Gxx -shared @objs $cApiObj @DllLinkFlags -o (Join-Path $BinDir "mkdb_c.dll")
+if ($LASTEXITCODE -ne 0) { throw "Failed linking mkdb_c.dll" }
 
 $elapsed = ((Get-Date) - $t0).TotalSeconds
 Write-Host ("=== Build completed in {0:F2}s ===" -f $elapsed)

@@ -19,7 +19,9 @@ def assert_close(got, exp, rel=1e-10, label=""):
 def main():
     root = Path(__file__).resolve().parents[1]
     test_exe = root / "bin" / "mkdb_tests.exe"
-    assert test_exe.exists(), f"Missing {test_exe}; run build.ps1 first"
+    if not test_exe.exists():
+        test_exe = root / "bin" / "mkdb_tests"
+    assert test_exe.exists(), f"Missing {test_exe}; build first"
 
     tmp = Path(tempfile.mkdtemp(prefix="mkdb_parity_"))
     try:

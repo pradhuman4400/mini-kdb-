@@ -332,6 +332,39 @@ QueryResult execute_query(const Database& db, const QueryPlan& plan, Backend req
         return res;
     }
 
+    // ---- Fast Path A0: Zero-mask fused single-predicate COUNT (no 12.5 MB bitmask!) ----
+    if (!has_or && plan.items.size() == 1 && plan.items[0].func == AggFunc::Count &&
+        plan.where.size() == 1 && plan.where[0].kind == Predicate::Kind::Cmp && !sym_impossible) {
+        const auto& pred = plan.where[0];
+        if (pred.col == "sym" && pred.op == CmpOp::Eq && !tbl.is_parted() &&
+            tbl.column("sym").code_width() == 1) {
+            const Column& sc = tbl.column("sym");
+            uint64_t cnt = k_filter_sym_u8_count(sc.as_u8() + start_row, range_n, static_cast<uint8_t>(single_sym), b);
+            ptxt << "  Operator: Zero-Mask SIMD Symbol Count (32 syms/cycle AVX2)\n";
+            res.columns = {plan.items[0].alias};
+            res.rows.push_back({std::to_string(cnt)});
+            res.rows_matched = cnt;
+            res.logical_bytes = range_n * 8;
+            res.physical_bytes = range_n;
+            res.elapsed_ns = now_ns() - t0;
+            res.plan_text = ptxt.str();
+            return res;
+        }
+        if (pred.col != "sym" && pred.col != "ts" && tbl.column(pred.col).dtype() == DType::Double) {
+            const Column& dc = tbl.column(pred.col);
+            uint64_t cnt = k_filter_count_f64(dc.as_double() + start_row, range_n, pred.op, pred.num_val, b);
+            ptxt << "  Operator: Zero-Mask Branchless SIMD Filter Count\n";
+            res.columns = {plan.items[0].alias};
+            res.rows.push_back({std::to_string(cnt)});
+            res.rows_matched = cnt;
+            res.logical_bytes = range_n * 8;
+            res.physical_bytes = range_n * 8;
+            res.elapsed_ns = now_ns() - t0;
+            res.plan_text = ptxt.str();
+            return res;
+        }
+    }
+
     // ---- Fast Path A: Zero-mask fused single-symbol VWAP (`WHERE sym = 'X'` on 1B dict codes) ----
     if (!has_or && plan.items.size() == 1 && plan.items[0].func == AggFunc::Vwap &&
         plan.where.size() == 1 && plan.where[0].col == "sym" && plan.where[0].kind == Predicate::Kind::Cmp &&

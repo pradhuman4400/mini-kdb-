@@ -1,19 +1,32 @@
 CXX      ?= g++
+IS_CLANG := $(findstring clang,$(shell $(CXX) --version 2>/dev/null))
 INC      := -Iinclude
-COMMON   := -std=c++17 -O3 -Wall -Wextra -Wno-unused-parameter -DNDEBUG $(INC)
+COMMON   := -std=c++17 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -DNDEBUG $(INC)
+ifeq ($(strip $(IS_CLANG)),)
 SCALAR   := $(COMMON) -fno-tree-vectorize -fno-tree-slp-vectorize
+else
+SCALAR   := $(COMMON) -fno-vectorize -fno-slp-vectorize
+endif
 AUTOVEC  := $(COMMON) -march=native
 AVX2     := $(COMMON) -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mtune=native
 LDFLAGS  := -O3 -pthread
 
 LIB_OBJS := build/platform.o build/thread_pool.o build/cpu_features.o build/codec_scalar.o build/codec_avx2.o \
-            build/column.o build/table.o build/kernels_scalar.o build/kernels_autovec.o \
-            build/kernels_avx2.o build/kernels_avx512.o build/kernels_mt.o \
-            build/generator.o build/query_parser.o build/query_exec.o
+            build/column.o build/table.o build/wal.o build/hdb.o \
+            build/kernels_scalar.o build/kernels_autovec.o build/kernels_avx2.o build/kernels_avx512.o build/kernels_mt.o \
+            build/generator.o build/query_parser.o build/query_exec.o build/c_api.o
 
-.PHONY: all clean test
+ASAN_FLAGS := -std=c++17 -O1 -g -fPIC -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter $(INC)
+ASAN_SRCS  := src/platform.cpp src/thread_pool.cpp src/cpu_features.cpp src/codec_scalar.cpp src/column.cpp \
+              src/table.cpp src/wal.cpp src/hdb.cpp src/kernels_scalar.cpp src/kernels_autovec.cpp \
+              src/kernels_avx512.cpp src/kernels_mt.cpp src/generator.cpp src/query_parser.cpp src/query_exec.cpp \
+              src/c_api.cpp tests/test_main.cpp
+
+.PHONY: all lib avx512-check asan clean test
 
 all: bin/mkdb bin/mkdb_bench bin/mkdb_tests
+
+lib: bin/libmkdb_c.so
 
 build bin:
 	mkdir -p $@
@@ -39,6 +52,16 @@ bin/mkdb_bench: $(LIB_OBJS) build/bench_main.o | bin
 	$(CXX) $^ $(LDFLAGS) -o $@
 bin/mkdb_tests: $(LIB_OBJS) build/test_main.o | bin
 	$(CXX) $^ $(LDFLAGS) -o $@
+bin/libmkdb_c.so: $(LIB_OBJS) | bin
+	$(CXX) -shared $^ $(LDFLAGS) -o $@
+
+avx512-check: | build
+	$(CXX) $(COMMON) -mavx512f -mavx512dq -mavx512bw -mavx512vl -c src/kernels_avx512.cpp -o build/kernels_avx512_check.o
+
+asan: | build bin
+	$(CXX) $(ASAN_FLAGS) -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -c src/codec_avx2.cpp -o build/codec_avx2_asan.o
+	$(CXX) $(ASAN_FLAGS) -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -c src/kernels_avx2.cpp -o build/kernels_avx2_asan.o
+	$(CXX) $(ASAN_FLAGS) $(ASAN_SRCS) build/codec_avx2_asan.o build/kernels_avx2_asan.o -pthread -o bin/mkdb_tests_asan
 
 test: bin/mkdb_tests
 	./bin/mkdb_tests

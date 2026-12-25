@@ -21,8 +21,13 @@ ThreadPool::ThreadPool(int num_threads) {
 }
 
 ThreadPool::~ThreadPool() {
+    shutdown();
+}
+
+void ThreadPool::shutdown() {
     {
         std::lock_guard<std::mutex> lk(cv_mu_);
+        if (stop_) return;
         stop_ = true;
         ++generation_;
     }
@@ -30,6 +35,7 @@ ThreadPool::~ThreadPool() {
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
+    workers_.clear();
 }
 
 void ThreadPool::worker_loop(int tid) {

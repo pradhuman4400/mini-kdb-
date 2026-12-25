@@ -1,0 +1,243 @@
+{
+  "trade_rows": 100000000,
+  "cpu_freq_mhz": 2100.0,
+  "versions": {
+    "numpy": "2.5.2",
+    "pandas": "2.2.3",
+    "duckdb": "2.0.1",
+    "polars": "2.2.0"
+  },
+  "results": [
+    {
+      "query": "q1_price_stats_std",
+      "engine": "mkdb_avx2",
+      "median_ms": 52.835,
+      "qps": 18.927,
+      "note": "100M zero-copy mmap"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "mkdb_mt",
+      "median_ms": 22.41,
+      "qps": 44.622,
+      "note": "100M zero-copy mmap"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "numpy",
+      "median_ms": 827.668,
+      "qps": 1.208,
+      "note": "100M"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "pandas",
+      "median_ms": 2445.149,
+      "qps": 0.409,
+      "note": "100M"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "polars",
+      "median_ms": 234.632,
+      "qps": 4.262,
+      "note": "100M (4-expr)"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "polars_fused",
+      "median_ms": 115.22,
+      "qps": 8.679,
+      "note": "100M MT fused"
+    },
+    {
+      "query": "q1_price_stats_std",
+      "engine": "duckdb",
+      "median_ms": 176.724,
+      "qps": 5.659,
+      "note": "100M MT SQL"
+    },
+    {
+      "query": "q2_filter_price_gt",
+      "engine": "numpy",
+      "median_ms": 71.53,
+      "qps": 13.98,
+      "note": "100M"
+    },
+    {
+      "query": "q2_filter_price_gt",
+      "engine": "pandas",
+      "median_ms": 117.56,
+      "qps": 8.506,
+      "note": "100M"
+    },
+    {
+      "query": "q2_filter_price_gt",
+      "engine": "polars",
+      "median_ms": 49.239,
+      "qps": 20.309,
+      "note": "100M MT"
+    },
+    {
+      "query": "q2_filter_price_gt",
+      "engine": "duckdb",
+      "median_ms": 69.016,
+      "qps": 14.489,
+      "note": "100M MT SQL"
+    },
+    {
+      "query": "q2_filter_price_gt",
+      "engine": "mkdb_mt",
+      "median_ms": 23.234,
+      "qps": 43.04,
+      "note": "100M DSL (zero-mask)"
+    },
+    {
+      "query": "q3_filter_sym_dict",
+      "engine": "mkdb_mt",
+      "median_ms": 3.307,
+      "qps": 302.407,
+      "note": "100M DSL (zero-mask)"
+    },
+    {
+      "query": "q3_filter_sym_dict",
+      "engine": "numpy",
+      "median_ms": 35.469,
+      "qps": 28.194,
+      "note": "100M"
+    },
+    {
+      "query": "q3_filter_sym_dict",
+      "engine": "pandas",
+      "median_ms": 72.38,
+      "qps": 13.816,
+      "note": "100M"
+    },
+    {
+      "query": "q3_filter_sym_dict",
+      "engine": "polars",
+      "median_ms": 6.216,
+      "qps": 160.873,
+      "note": "100M MT"
+    },
+    {
+      "query": "q3_filter_sym_dict",
+      "engine": "duckdb",
+      "median_ms": 24.399,
+      "qps": 40.985,
+      "note": "100M MT SQL"
+    },
+    {
+      "query": "q6_global_vwap",
+      "engine": "mkdb_mt",
+      "median_ms": 30.836,
+      "qps": 32.43,
+      "note": "100M compressed vol"
+    },
+    {
+      "query": "q7_sym_vwap_parted",
+      "engine": "mkdb_mt",
+      "median_ms": 2.177,
+      "qps": 459.284,
+      "note": "100M p# slice"
+    },
+    {
+      "query": "q7_sym_vwap_aapl",
+      "engine": "mkdb_mt",
+      "median_ms": 27.42,
+      "qps": 36.47,
+      "note": "100M zero-mask"
+    },
+    {
+      "query": "q6_global_vwap",
+      "engine": "numpy",
+      "median_ms": 289.236,
+      "qps": 3.457,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q6_global_vwap",
+      "engine": "pandas",
+      "median_ms": 463.117,
+      "qps": 2.159,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q6_global_vwap",
+      "engine": "polars",
+      "median_ms": 228.889,
+      "qps": 4.369,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q7_sym_vwap_aapl",
+      "engine": "polars",
+      "median_ms": 100.648,
+      "qps": 9.936,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q10_ohlcv_1s",
+      "engine": "polars",
+      "median_ms": 491.607,
+      "qps": 2.034,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q6_global_vwap",
+      "engine": "duckdb",
+      "median_ms": 74.834,
+      "qps": 13.363,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q7_sym_vwap_aapl",
+      "engine": "duckdb",
+      "median_ms": 74.388,
+      "qps": 13.443,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q10_ohlcv_1s",
+      "engine": "duckdb",
+      "median_ms": 459.539,
+      "qps": 2.176,
+      "note": "scaled from 10M"
+    },
+    {
+      "query": "q11_asof_join",
+      "engine": "mkdb_mt",
+      "median_ms": 114.155,
+      "qps": 8.76,
+      "note": "100Mx20M native"
+    },
+    {
+      "query": "q11_asof_join",
+      "engine": "pandas",
+      "median_ms": 6888.845,
+      "qps": 0.145,
+      "note": "scaled from 2Mx400k"
+    },
+    {
+      "query": "q11_asof_join",
+      "engine": "polars",
+      "median_ms": 811.21,
+      "qps": 1.233,
+      "note": "scaled from 2Mx400k"
+    },
+    {
+      "query": "q11_asof_join",
+      "engine": "duckdb",
+      "median_ms": 5595.335,
+      "qps": 0.179,
+      "note": "scaled from 2Mx400k"
+    },
+    {
+      "query": "q10_ohlcv_1s",
+      "engine": "mkdb_mt",
+      "median_ms": 41.69,
+      "qps": 23.987,
+      "note": "100M DSL (23.4k bars)"
+    }
+  ]
+}
